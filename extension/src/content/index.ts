@@ -695,6 +695,7 @@ function bootstrap(): void {
   let mseFlushTimer: number | null = null;
   let upgradePrefetchTimer: number | null = null;
   let mseEncodedFragStarts = new Set<number>();
+  let activeMseTrackId: number | null = null;
   let mediaPollTimer: number | null = null;
 
   // Waiters notified immediately when the first network audio URL or MSE chunk arrives
@@ -872,6 +873,7 @@ function bootstrap(): void {
     fatalErrorEncountered = false;
     currentMode = "idle";
     mseEncodedFragStarts = new Set<number>();
+    activeMseTrackId = null;
     backoff.reset();
   }
 
@@ -2106,6 +2108,10 @@ function bootstrap(): void {
     }
     const track = sniffer.getPrimaryMseTrack();
     if (!track || !track.initSegment || track.fragments.length === 0) return false;
+    if (activeMseTrackId !== track.sourceBufferId) {
+      activeMseTrackId = track.sourceBufferId;
+      mseEncodedFragStarts.clear();
+    }
 
     const allFrags = track.fragments;
     const freshIndices: number[] = [];
@@ -2602,21 +2608,31 @@ function bootstrap(): void {
         staleSpaVideoSrc = "";
         staleSpaDuration = 0;
 
+        const savedPrevTracks = new Set(pendingSpaPrevTracks);
+        const savedPrevMseIds = new Set(pendingSpaPrevMseIds);
+        pendingSpaPrevTracks.clear();
+        pendingSpaPrevMseIds.clear();
+
         if (swapRes.swapped) {
-          if (pendingSpaPrevTracks.size > 0) {
-            staleSpaTrackSignatures = new Set(pendingSpaPrevTracks);
+          if (savedPrevTracks.size > 0) {
+            staleSpaTrackSignatures = new Set(savedPrevTracks);
             staleSpaFilterUntilMs = Date.now() + 4000;
             sniffer.removeTrackSignatures(staleSpaTrackSignatures);
           }
           // Only remove old MSE SourceBuffers so newly created video's init segment is preserved
-          if (pendingSpaPrevMseIds.size > 0) {
-            sniffer.removeMseTracks(pendingSpaPrevMseIds);
+          if (savedPrevMseIds.size > 0) {
+            sniffer.removeMseTracks(savedPrevMseIds);
           } else {
             sniffer.clearMseTracks();
           }
+        } else if (savedPrevMseIds.size > 0) {
+          // Even if swap detection timed out, remove previous video's tracks once a newer
+          // audio SourceBuffer has arrived so stale audio never leaks into the new page.
+          const curIds = sniffer.getObservedMseTrackIds();
+          if (curIds.some((id) => !savedPrevMseIds.has(id))) {
+            sniffer.removeMseTracks(savedPrevMseIds);
+          }
         }
-        pendingSpaPrevTracks.clear();
-        pendingSpaPrevMseIds.clear();
       }
 
       if (isPlatformAdBreakActive(mediaEl)) {
@@ -2679,6 +2695,10 @@ function bootstrap(): void {
         await sendRuntimeMessage({ type: "CLEAR_OFFSCREEN_VIDEO_CACHE", mediaKey });
         if (isStale(gen, signal)) return;
         resetMediaState();
+        const primaryMse = sniffer.getPrimaryMseTrack();
+        if (primaryMse) {
+          sniffer.retainOnlyMseTrack(primaryMse.sourceBufferId);
+        }
         skipController.setSegments([], dur, []);
       } else {
         const cached = await sendRuntimeMessage<GetCachedSegmentsResponse>({
@@ -2821,7 +2841,15 @@ function bootstrap(): void {
 
     if (data.kind === "URL_CHANGED") {
       const method = data.method === "replaceState" ? "replaceState" : "pushState";
-      window.setTimeout(() => checkMediaPresence(method), 150);
+      // Snapshot pre-navigation tracks immediately before the 150ms settle delay so any
+      // SourceBuffer created by the incoming SPA video during those 150ms is never misclassified
+      // as belonging to the departing video.
+      const preNavSnapshot = {
+        tracks: new Set(sniffer.getObservedTrackSignatures()),
+        mseIds: new Set(sniffer.getObservedMseTrackIds()),
+        mseSeq: mseSourceCreatedSeq,
+      };
+      window.setTimeout(() => checkMediaPresence(method, preNavSnapshot), 150);
       return;
     }
 
@@ -2971,7 +2999,10 @@ function bootstrap(): void {
   );
 
   // Generic SPA navigation + media element discovery loop
-  const checkMediaPresence = (navTrigger?: "pushState" | "replaceState"): void => {
+  const checkMediaPresence = (
+    navTrigger?: "pushState" | "replaceState",
+    preNavSnapshot?: { tracks: Set<string>; mseIds: Set<number>; mseSeq: number }
+  ): void => {
     if (!settingsLoaded || !isEnabledForCurrentPage(currentSettings)) {
       return;
     }
@@ -3004,9 +3035,13 @@ function bootstrap(): void {
       currentPathname = nextPathname;
       // Snapshot the departing video's media src & track signatures WITHOUT wiping `sniffer` yet;
       // they are only discarded once `waitForSpaMediaSwap` confirms the media actually swapped!
-      pendingSpaPrevTracks = new Set(sniffer.getObservedTrackSignatures());
-      pendingSpaPrevMseIds = new Set(sniffer.getObservedMseTrackIds());
-      staleSpaMseSourceSeq = mseSourceCreatedSeq;
+      pendingSpaPrevTracks = preNavSnapshot
+        ? new Set(preNavSnapshot.tracks)
+        : new Set(sniffer.getObservedTrackSignatures());
+      pendingSpaPrevMseIds = preNavSnapshot
+        ? new Set(preNavSnapshot.mseIds)
+        : new Set(sniffer.getObservedMseTrackIds());
+      staleSpaMseSourceSeq = preNavSnapshot ? preNavSnapshot.mseSeq : mseSourceCreatedSeq;
       staleSpaVideoSrc = currentMediaEl ? currentMediaEl.currentSrc || currentMediaEl.src || "" : "";
       staleSpaDuration = currentMediaDuration;
     }

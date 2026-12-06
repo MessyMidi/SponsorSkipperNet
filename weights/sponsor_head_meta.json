@@ -18,7 +18,7 @@
   "recommended_threshold": 0.85,
   "frame_temp": 2.2,
   "weight_format": "matmul_nbits_q4_b32_sym",
-  "encoder_quantization": "matmul_nbits_q8_b128_sym",
+  "encoder_quantization": "matmul_nbits_q4_b64_tp_q8_b128_sym",
   "val_metrics": {
     "val_videos": 1249,
     "sponsor_pr_auc": 0.9121,

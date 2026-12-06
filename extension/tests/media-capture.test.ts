@@ -410,4 +410,55 @@ describe("media-sniffer & live-audio-capture", () => {
     const decodedClusters = extractWebmClusters(new Uint8Array(assembled!.buffer), 1_000_000, true);
     expect(decodedClusters.clusters.map((c) => c.startSec)).toEqual([0, 10]);
   });
+
+  it("prefers the newest ready MSE SourceBuffer over an older SPA video with more fragments and resets fragments on new moov", () => {
+    const makeInit = (timescale: number): Uint8Array => {
+      const mdhdPayload = new Uint8Array(24);
+      new DataView(mdhdPayload.buffer).setUint32(12, timescale, false);
+      const ftyp = makeBox("ftyp", new Uint8Array(8));
+      const moov = makeBox("moov", makeBox("trak", makeBox("mdia", makeBox("mdhd", mdhdPayload))));
+      const out = new Uint8Array(ftyp.length + moov.length);
+      out.set(ftyp, 0);
+      out.set(moov, ftyp.length);
+      return out;
+    };
+    const makeFrag = (sec: number, timescale: number): Uint8Array => {
+      const tfdt = new Uint8Array(8);
+      new DataView(tfdt.buffer).setUint32(4, Math.round(sec * timescale), false);
+      const moof = makeBox("moof", makeBox("traf", makeBox("tfdt", tfdt)));
+      const mdat = makeBox("mdat", new Uint8Array(32));
+      const out = new Uint8Array(moof.length + mdat.length);
+      out.set(moof, 0);
+      out.set(mdat, moof.length);
+      return out;
+    };
+
+    const sniffer = new GenericMediaSniffer();
+    // Old SPA video (sourceBufferId = 1) accumulated many fragments
+    sniffer.recordMseChunk(1, "audio/mp4", makeInit(44100));
+    for (let s = 0; s < 20; s += 5) {
+      sniffer.recordMseChunk(1, "audio/mp4", makeFrag(s, 44100));
+    }
+    expect(sniffer.getPrimaryMseTrack()?.sourceBufferId).toBe(1);
+
+    // New SPA video (sourceBufferId = 2) arrives with init -> immediately supersedes stale track 1
+    // so playback never falls back to the previous video's fragments while waiting for fragment #1
+    sniffer.recordMseChunk(2, "audio/mp4", makeInit(48000));
+    expect(sniffer.getPrimaryMseTrack()?.sourceBufferId).toBe(2);
+    expect(sniffer.getPrimaryMseTrack()?.fragments).toHaveLength(0);
+    sniffer.recordMseChunk(2, "audio/mp4", makeFrag(0, 48000));
+    expect(sniffer.getPrimaryMseTrack()?.sourceBufferId).toBe(2);
+    expect(sniffer.getPrimaryMseTrack()?.fragments).toHaveLength(1);
+
+    // Reusing track 2 with a different moov (new timescale/stream) clears stale fragments
+    sniffer.recordMseChunk(2, "audio/mp4", makeInit(44100));
+    expect(sniffer.getPrimaryMseTrack()?.fragments).toHaveLength(0);
+    sniffer.recordMseChunk(2, "audio/mp4", makeFrag(0, 44100));
+    expect(sniffer.getPrimaryMseTrack()?.fragments).toHaveLength(1);
+    expect(sniffer.getPrimaryMseTrack()?.timescale).toBe(44100);
+
+    // retainOnlyMseTrack prunes stale tracks
+    sniffer.retainOnlyMseTrack(2);
+    expect(sniffer.getObservedMseTrackIds()).toEqual([2]);
+  });
 });

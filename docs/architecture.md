@@ -40,7 +40,7 @@ To render color-coded segment markers across arbitrary web players without site-
 Inference runs inside a Chromium Manifest V3 Offscreen Document (`extension/src/offscreen/index.ts`) using `onnxruntime-web` (WebGPU preferred, automatic CPU WASM SIMD fallback):
 
 1. **Audio Frontend (`extension/src/core/fbank.ts`)**: Resamples chunks to 16 kHz mono, computes Kaldi-compatible 80-bin Mel filterbanks (`25 ms` window / `10 ms` hop), applies LFR(`m=7, n=6`) and CMVN (`weights/sensevoice_cmvn.json`), and extracts 8-dimensional 4.0 Hz local acoustic cues (RMS, silence ratio, RMS-std, ZCR, low/high Mel energy, spectral flux, spectral contrast).
-2. **Audio Encoder (`sensevoice_encoder.onnx`, `44.46 MiB`)**: Triple-KD distilled 14-layer SANM encoder quantized to 8-bit `MatMulNBits` (`block_size=128`, symmetric), processed in 30s chunks with 2s overlap.
+2. **Audio Encoder (`sensevoice_encoder.onnx`, `28.85 MiB`)**: Triple-KD distilled 14-layer SANM encoder quantized with mixed-precision `MatMulNBits` (top-3 `tp_encoders` in 8-bit `block_size=128` symmetric, remaining 11 layers in 4-bit `block_size=64` symmetric; `0.9951` cosine fidelity vs FP32), processed in 30s chunks with 2s overlap.
 3. **Temporal Localization Head (`sponsor_head.onnx`, `5.69 MiB`)**: 4.0 Hz 1D Temporal U-Net + 4-layer RoPE Conformer + ActionFormer boundary offset regression head (`d_model=256`, quantized to 4-bit `MatMulNBits`).
 4. **Post-Processing (`extension/src/core/sponsor-decoder.ts`)**: Asymmetric hysteresis thresholding, double-boundary splitting, sub-step centroid peak snapping, and offset median consensus.
 

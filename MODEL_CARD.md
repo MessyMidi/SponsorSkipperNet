@@ -87,10 +87,10 @@ model-index:
 
 **SponsorSkipperNet v1** is a compact, **pure-audio** temporal segment localization system that detects in-video sponsor reads, self-promotions, interaction reminders, intros, and outros directly from raw audio — without ASR transcripts, video frames, metadata scraping, or cloud APIs.
 
-The default shipped **`v1`** release pairs a **Triple-KD distilled 14-layer SenseVoice audio encoder** (`44.3M` params → **`44.46 MiB` Q8 `b128` `MatMulNBits`**, `0.9999` cosine fidelity vs FP32, **5× fewer layers** than the 70-layer teacher) with a knowledge-distilled **4.0 Hz temporal localization head** (`d_model=256`, 4 RoPE Conformer layers, `6.72M` params → **`5.69 MiB` Q4 `MatMulNBits`**). Both stages export to standard ONNX opset-17, keeping the complete browser extension archive around **53 MiB** (`74.4 MiB` unpacked).
+The default shipped **`v1`** release pairs a **Triple-KD distilled 14-layer SenseVoice audio encoder** (`44.3M` params → **`28.85 MiB` mixed Q4/Q8 `MatMulNBits`**: top-3 `tp_encoders` in Q8 `b128`, remaining 11 layers in Q4 `b64`, `0.9951` cosine fidelity vs FP32, **5× fewer layers** than the 70-layer teacher) with a knowledge-distilled **4.0 Hz temporal localization head** (`d_model=256`, 4 RoPE Conformer layers, `6.72M` params → **`5.69 MiB` Q4 `MatMulNBits`**). Both stages export to standard ONNX opset-17, keeping the complete browser extension archive around **38 MiB** (`62.4 MiB` unpacked).
 
 On a strict **1,249-video unseen-creator benchmark** (zero creator overlap between train and validation):
-- **Shipped `v1` (`50.19 MiB` total weights)**: **0.9121 Sponsor Frame PR-AUC**, **0.8685 Segment F1 @ IoU ≥ 0.5** at default `th=0.85` (`96.03%` precision, `79.26%` recall, `0.9249` mean IoU, `1.53%` ad-free FPR, **0.98s** end MAE with `91.7%` within ±2s; peak F1 **0.8742** @ `th=0.80`; strict `th=0.90` reaches **`0.51%`** ad-free FPR / `97.38%` precision).
+- **Shipped `v1` (`34.58 MiB` total weights)**: **0.9121 Sponsor Frame PR-AUC**, **0.8685 Segment F1 @ IoU ≥ 0.5** at default `th=0.85` (`96.03%` precision, `79.26%` recall, `0.9249` mean IoU, `1.53%` ad-free FPR, **0.98s** end MAE with `91.7%` within ±2s; peak F1 **0.8742** @ `th=0.80`; strict `th=0.90` reaches **`0.51%`** ad-free FPR / `97.38%` precision).
 - **High-Accuracy Reference `v1-full` (`~166 MB` weights, 70-layer backbone)**: **0.9455 PR-AUC**, **0.9095 F1 @ IoU ≥ 0.5** (`97.80%` precision, `84.99%` recall, `0.85%` ad-free FPR, `0.89s` end MAE).
 
 ---
@@ -107,7 +107,7 @@ On a strict **1,249-video unseen-creator benchmark** (zero creator overlap betwe
 | **Temporal Resolution** | `4.0 Hz` (`0.25s` per step) / `1.0 Hz` global reasoning bottleneck | `4.0 Hz` (`0.25s` per step) / `1.0 Hz` global reasoning bottleneck |
 | **Output Categories (5)** | `sponsor`, `selfpromo`, `interaction`, `intro`, `outro` | `sponsor`, `selfpromo`, `interaction`, `intro`, `outro` |
 | **Default Operating Threshold** | `0.85` (`T = 2.2` baked into ONNX); `0.90` strict | `0.88` (`T = 2.1` baked into ONNX) |
-| **Quantized Weight Size** | **`50.19 MiB`** (`44.46 MiB` Q8 b128 enc + `5.69 MiB` Q4 b32 head) | `~166.2 MB` (`142.6 MB` Q4 b32 enc + `23.6 MB` FP16 head) |
+| **Quantized Weight Size** | **`34.58 MiB`** (`28.85 MiB` Q4/Q8 enc + `5.69 MiB` Q4 b32 head) | `~166.2 MB` (`142.6 MB` Q4 b32 enc + `23.6 MB` FP16 head) |
 | **License** | MIT | MIT |
 
 ### End-to-End Architecture
@@ -244,7 +244,7 @@ Verified end-to-end on **20 real unseen-creator audio files** (14 positive inclu
 | **`v1` Q4 (`b32`) + FP16 Head (14L)** | `28.59 MB` | `14.56 MB` | `43.15 MB` | `0.9490` | `0.8000` vs `0.8000` (`0.0%` FPR) | `0.9121` / `0.8685` | `1.53%` | Verified |
 | **`v1` Q4 (`b32`) + Q4 Head (14L)** | `28.59 MB` | `5.96 MB` | `34.55 MB` | `0.9490` | `0.8000` vs `0.8000` (`0.0%` FPR) | `0.9121` / `0.8685` | `1.53%` | Verified |
 | **`v1` Q4 (`b64`) + Q4 Head (14L)** | `24.64 MiB` | `5.69 MiB` | `30.36 MiB` | `0.9264` (`MAE 0.0238`) | `0.8000` vs `0.8000` (`mIoU 0.9096`, `0.0%` FPR) | `0.9121` / `0.8685` (`0.8742` peak) | `1.53%` (`0.51%` @0.90) | Superseded (`v1.0–1.1.0`) |
-| **Shipped `v1` Q8 (`b128`) + Q4 Head (14L)** | **`44.46 MiB`** | **`5.69 MiB`** | **`50.19 MiB`** | **`0.9999`** (`MAE 0.0008`) | **`0.8000` vs `0.8000` (`0.0%` FPR, near-lossless FP32)** | **`0.9121` / `0.8685` (`0.8742` peak)** | **`1.53%` (`0.51%` @0.90)** | **Shipped Default (`v1.2.0+`)** |
+| **Shipped `v1` Mix Q4(`b64`)+TP-Q8(`b128`) + Q4 Head (14L)** | **`28.85 MiB`** | **`5.69 MiB`** | **`34.58 MiB`** | **`0.9951`** (`MAE 0.0036`) | **`0.8000` vs `0.8000` (`mIoU 0.9066`, `End MAE 1.68s`, `0.0%` FPR)** | **`0.9121` / `0.8685` (`0.8742` peak)** | **`1.53%` (`0.51%` @0.90)** | **Shipped Default (`v1.2.0+`)** |
 
 ---
 

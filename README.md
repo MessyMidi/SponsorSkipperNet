@@ -7,7 +7,7 @@
 Local pure-audio temporal segment localization model & browser extension for marking and skipping in-video sponsor segments.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0ea5e9.svg)](LICENSE)
-[![Model: v1 (50.2 MiB)](https://img.shields.io/badge/Model-v1%20(50.2%20MiB)-10b981.svg)](MODEL_CARD.md)
+[![Model: v1 (34.6 MiB)](https://img.shields.io/badge/Model-v1%20(34.6%20MiB)-10b981.svg)](MODEL_CARD.md)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -34,13 +34,13 @@ All inference runs locally on your device without external APIs or crowdsourced 
 Two model variants are currently available:
 
 - **`v1-full`**: the original 70-layer SenseVoice Encoder model (`~166 MB`), offering higher accuracy for reference and offline inference.
-- **`v1`** *(bundled by default)*: a lightweight version distilled from `v1-full` (14-layer SenseVoice Encoder in 8-bit `MatMulNBits` + 4-bit head, `50.2 MiB` total weights, `~53 MiB` extension package) designed for local real-time browser inference.
+- **`v1`** *(bundled by default)*: a lightweight version distilled from `v1-full` (14-layer SenseVoice Encoder in mixed Q4/Q8 `MatMulNBits` + 4-bit head, `34.6 MiB` total weights, `~38 MiB` extension package) designed for local real-time browser inference.
 
 Evaluated on **1,249 unseen-creator videos** (zero creator overlap between training and validation):
 
 | Variant | Weight Size | Sponsor Precision / Recall | Segment F1 | Ad-Free FPR | End-Boundary Error |
 | --- | --- | --- | --- | --- | --- |
-| **`v1`** (default) | `50.2 MiB` | `96.0%` / `79.3%` | `0.8685` | `1.53%` (`0.51%` strict) | `0.98s` (`91.7%` within ±2s) |
+| **`v1`** (default) | `34.6 MiB` | `96.0%` / `79.3%` | `0.8685` | `1.53%` (`0.51%` strict) | `0.98s` (`91.7%` within ±2s) |
 | **`v1-full`** | `~166 MB` | `97.8%` / `85.0%` | `0.9095` | `0.85%` | `0.89s` |
 
 See [MODEL_CARD.md](MODEL_CARD.md) for full benchmarks, per-category metrics, architecture details, and limitations.

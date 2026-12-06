@@ -545,6 +545,27 @@ export function ingestMseAudioChunk(
       mergedInit.set(p, pos);
       pos += p.byteLength;
     }
+    const prevInit = track.initSegment;
+    let initChanged = false;
+    if (prevInit !== null) {
+      if (prevInit.byteLength !== mergedInit.byteLength) {
+        initChanged = true;
+      } else {
+        for (let k = 0; k < mergedInit.byteLength; k++) {
+          if (prevInit[k] !== mergedInit[k]) {
+            initChanged = true;
+            break;
+          }
+        }
+      }
+    }
+    if (initChanged) {
+      // A different moov on the same SourceBuffer signals a new stream or quality/codec switch;
+      // drop old fragments so timestamp deduplication never discards new stream audio.
+      track.fragments = [];
+      track.totalBytes = 0;
+      track.pendingBytes = new Uint8Array(0);
+    }
     track.initSegment = mergedInit;
     track.timescale = findMediaTimescale(view, moov);
   }
@@ -935,18 +956,40 @@ export class GenericMediaSniffer {
   }
 
   public getPrimaryMseTrack(): MseAudioTrackBuffer | null {
+    const hasUsableHeader = (t: MseAudioTrackBuffer): boolean =>
+      Boolean(t.initSegment || t.rawChunks.length > 0);
     let best: MseAudioTrackBuffer | null = null;
     for (const track of this.mseTracks.values()) {
       if (!best) {
         best = track;
         continue;
       }
-      const bestScore = (best.initSegment ? 1000 : 0) + best.fragments.length * 10 + best.rawChunks.length;
-      const curScore = (track.initSegment ? 1000 : 0) + track.fragments.length * 10 + track.rawChunks.length;
-      if (curScore > bestScore || (curScore === bestScore && track.updatedAt > best.updatedAt)) {
+      const bestReady = hasUsableHeader(best);
+      const curReady = hasUsableHeader(track);
+      if (curReady !== bestReady) {
+        if (curReady) best = track;
+        continue;
+      }
+      // Prefer the newest initialized audio SourceBuffer (monotonic sourceBufferId) so a freshly
+      // loaded SPA video immediately supersedes any lingering fragments from a previous video
+      // and never falls back to stale tracks while its first fragment is arriving.
+      if (track.sourceBufferId !== best.sourceBufferId) {
+        if (track.sourceBufferId > best.sourceBufferId) best = track;
+        continue;
+      }
+      if (track.updatedAt > best.updatedAt) {
         best = track;
       }
     }
     return best;
+  }
+
+  /** Remove all MSE tracks except the specified sourceBufferId (e.g. when pruning stale SPA buffers). */
+  public retainOnlyMseTrack(sourceBufferId: number): void {
+    for (const id of Array.from(this.mseTracks.keys())) {
+      if (id !== sourceBufferId) {
+        this.mseTracks.delete(id);
+      }
+    }
   }
 }
