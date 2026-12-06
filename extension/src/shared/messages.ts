@@ -10,6 +10,22 @@ import type {
   TimeRange,
 } from "./types";
 
+export const BATTERY_PAUSE_MESSAGE = "Paused on battery power";
+
+export interface BatteryPauseState {
+  paused: boolean;
+}
+
+export interface BatteryPauseChanged extends BatteryPauseState {
+  type: "BATTERY_PAUSE_CHANGED";
+}
+
+export interface SetBatteryPauseRequest {
+  type: "SET_BATTERY_PAUSE";
+  target?: "offscreen";
+  enabled: boolean;
+}
+
 // --- Content -> Background -> Offscreen Inference Messages ---
 
 export interface EncodeAudioBatchRequest {
@@ -208,6 +224,9 @@ export interface SyncSiteScriptsResponse {
 }
 
 export type RuntimeRequest =
+  | { type: "GET_BATTERY_PAUSE" }
+  | BatteryPauseChanged
+  | SetBatteryPauseRequest
   | EncodeAudioBatchRequest
   | PredictSponsorHeadRequest
   | ClearOffscreenVideoCacheRequest

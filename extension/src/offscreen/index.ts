@@ -38,6 +38,7 @@ import type {
   PredictSponsorHeadRequest,
   PredictSponsorHeadResponse,
   ReloadSponsorHeadResponse,
+  SetBatteryPauseRequest,
 } from "../shared/messages";
 import { loadCustomSponsorHead } from "../shared/storage";
 import type {
@@ -45,6 +46,7 @@ import type {
   CustomHeadInfo,
   InferenceBackendPreference,
 } from "../shared/types";
+import { checkBatteryPause, getBatteryWorkSignal, setBatteryPause } from "./battery-pause";
 
 // Critical for MV3 offscreen (no COOP/COEP SharedArrayBuffer -> single-threaded WASM)
 ort.env.wasm.wasmPaths = {
@@ -511,8 +513,10 @@ async function runSingleWindowPass(
   numSteps: number,
   offsetSec: number,
   totalDuration: number,
-  stepSec: number
+  stepSec: number,
+  signal: AbortSignal
 ): Promise<HeadWindowOutputs> {
+  await checkBatteryPause(signal);
   const posFeats = buildPositionFeatures(numSteps, offsetSec, totalDuration, stepSec);
   const mask = new Float32Array(numSteps);
   mask.fill(1.0);
@@ -543,6 +547,7 @@ async function runSingleWindowPass(
     boundaryTensor = outputs["boundary_probs"];
     offsetTensor = outputs["offset_preds"];
     videoTensor = outputs["video_probs"];
+    await checkBatteryPause(signal);
 
     if (!frameTensor) {
       throw new Error("SponsorSkipperNet Head returned no frame_probs output");
@@ -580,7 +585,8 @@ async function runSlidingWindowHead(
   numSteps: number,
   offsetSec: number,
   totalDuration: number,
-  stepSec: number
+  stepSec: number,
+  signal: AbortSignal
 ): Promise<HeadWindowOutputs> {
   const maxWinSteps = Math.round(MAX_WINDOW_SEC / stepSec);
   if (numSteps <= maxWinSteps) {
@@ -592,7 +598,8 @@ async function runSlidingWindowHead(
       numSteps,
       offsetSec,
       totalDuration,
-      stepSec
+      stepSec,
+      signal
     );
   }
 
@@ -638,7 +645,8 @@ async function runSlidingWindowHead(
       wLen,
       offsetSec + s0 * stepSec,
       totalDuration,
-      stepSec
+      stepSec,
+      signal
     );
 
     if (out.boundaryProbs) sawBoundary = true;
@@ -713,8 +721,10 @@ async function runSlidingWindowHead(
 }
 
 async function handleEncodeAudioBatch(
-  msg: EncodeAudioBatchRequest
+  msg: EncodeAudioBatchRequest,
+  signal: AbortSignal
 ): Promise<EncodeAudioBatchResponse> {
+  await checkBatteryPause(signal);
   const t0 = performance.now();
 
   let mono16k: Float32Array;
@@ -763,6 +773,7 @@ async function handleEncodeAudioBatch(
   }
 
   const cmvn = await ensureCmvnLoaded();
+  await checkBatteryPause(signal);
   const session = await ensureEncoderLoaded(msg.backendPreference);
 
   const subChunks = buildOverlappingSubChunkPlan(
@@ -783,6 +794,7 @@ async function handleEncodeAudioBatch(
   const localAcCounts = new Float32Array(localLen);
 
   for (const chunk of subChunks) {
+    await checkBatteryPause(signal);
     const subWav = mono16k.subarray(chunk.padStartSample, chunk.padEndSample);
     const fe = extractSenseVoiceFrontendWithFbank(subWav, cmvn);
     if (fe.numFrames <= 0) continue;
@@ -811,6 +823,7 @@ async function handleEncodeAudioBatch(
         speech_lengths: lengthsTensor,
       });
       encTensor = outputs["encoder_out"] ?? outputs[session.outputNames[0]];
+      await checkBatteryPause(signal);
       if (!encTensor) {
         throw new Error("Audio encoder returned empty output");
       }
@@ -873,8 +886,10 @@ async function handleEncodeAudioBatch(
 }
 
 async function handlePredictSponsorHead(
-  msg: PredictSponsorHeadRequest
+  msg: PredictSponsorHeadRequest,
+  signal: AbortSignal
 ): Promise<PredictSponsorHeadResponse> {
+  await checkBatteryPause(signal);
   const t0 = performance.now();
   const cache = mediaFeatureCaches.get(msg.mediaKey);
 
@@ -939,7 +954,8 @@ async function handlePredictSponsorHead(
       t4,
       offsetSec,
       msg.totalDuration,
-      SPONSOR_V2_STEP_SEC
+      SPONSOR_V2_STEP_SEC,
+      signal
     );
     segments = decodeSegmentsFromProbs({
       frameProbs: out.frameProbs,
@@ -963,7 +979,8 @@ async function handlePredictSponsorHead(
       pooled1Hz.numSeconds,
       offsetSec,
       msg.totalDuration,
-      1.0
+      1.0,
+      signal
     );
     segments = decodeSegmentsFromProbs({
       frameProbs: out.frameProbs,
@@ -1021,6 +1038,7 @@ async function handleReloadSponsorHead(): Promise<ReloadSponsorHeadResponse> {
 }
 
 type OffscreenMessage =
+  | SetBatteryPauseRequest
   | EncodeAudioBatchRequest
   | PredictSponsorHeadRequest
   | ClearOffscreenVideoCacheRequest
@@ -1029,10 +1047,16 @@ type OffscreenMessage =
 
 async function dispatchOffscreenMessage(msg: OffscreenMessage): Promise<unknown> {
   switch (msg.type) {
-    case "ENCODE_AUDIO_BATCH":
-      return enqueueInference(() => handleEncodeAudioBatch(msg));
-    case "PREDICT_SPONSOR_HEAD":
-      return enqueueInference(() => handlePredictSponsorHead(msg));
+    case "SET_BATTERY_PAUSE":
+      return setBatteryPause(msg.enabled);
+    case "ENCODE_AUDIO_BATCH": {
+      const signal = getBatteryWorkSignal();
+      return enqueueInference(() => handleEncodeAudioBatch(msg, signal));
+    }
+    case "PREDICT_SPONSOR_HEAD": {
+      const signal = getBatteryWorkSignal();
+      return enqueueInference(() => handlePredictSponsorHead(msg, signal));
+    }
     case "CLEAR_OFFSCREEN_VIDEO_CACHE":
       return enqueueInference(async () => handleClearOffscreenVideoCache(msg));
     case "GET_MODEL_INFO":
