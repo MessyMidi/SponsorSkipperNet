@@ -1,3 +1,4 @@
+import { UpcomingSkipDecision } from "../core/notice-model";
 import {
   getTotalScannedSeconds,
   mergeTimeRanges,
@@ -8,6 +9,7 @@ import {
   computeNextBoundaryDelayMs,
   createInitialSkipState,
   evaluateSkipStep,
+  findUpcomingAutoSkipCandidate,
   getSegmentAction,
   isInsideHalfOpen,
   markSegmentsUndone,
@@ -18,11 +20,15 @@ import type { NoticeKind, PlayerUI } from "./player-ui";
 
 const MONITOR_THROTTLE_MS = 1500;
 
-interface ActiveNoticeState {
+interface ManagedNoticeState {
+  id: string;
   kind: NoticeKind;
   segments: SponsorSegment[];
   undoStartTime: number;
   targetTime: number;
+  upcomingStart?: number;
+  playbackEnd?: number;
+  createdBeforeStart?: boolean;
 }
 
 export class SkipController {
@@ -36,6 +42,7 @@ export class SkipController {
   private scannedRanges: TimeRange[] = [];
   private playbackMonitor: ((time: number, isSeek: boolean) => void) | null = null;
   private onTimeSaved: ((seconds: number) => void) | null = null;
+  private onHideNotices: (() => void) | null = null;
   private recordedSkippedRanges: TimeRange[] = [];
   private lastMonitorEmitAt = 0;
 
@@ -44,7 +51,10 @@ export class SkipController {
   private waiting = false;
   private timerId: number | null = null;
   private readonly dismissedManualIds = new Set<string>();
-  private activeNotice: ActiveNoticeState | null = null;
+  private readonly dismissedUpcomingIds = new Set<string>();
+  private readonly upcomingDecisions = new UpcomingSkipDecision();
+  private readonly notices = new Map<string, ManagedNoticeState>();
+  private noticeSeq = 0;
   private adSuspended = false;
   private destroyed = false;
 
@@ -108,16 +118,19 @@ export class SkipController {
   };
 
   private readonly onKeyDown = (event: KeyboardEvent): void => {
-    if (this.destroyed || !this.activeNotice) return;
+    if (this.destroyed || this.notices.size === 0) return;
     if (event.defaultPrevented || event.isComposing) return;
     if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
     if (this.isEditableEventTarget(event)) return;
+
+    const target = this.getPrimaryActionableNotice();
+    if (!target) return;
 
     if (event.key === "Enter") {
       event.preventDefault();
       event.stopPropagation();
       if (!event.repeat) {
-        this.handleNoticePrimaryAction();
+        this.handleNoticePrimaryAction(target.id);
       }
       return;
     }
@@ -126,7 +139,7 @@ export class SkipController {
       event.preventDefault();
       event.stopPropagation();
       if (!event.repeat) {
-        this.dismissActiveNotice();
+        this.dismissNoticeById(target.id);
       }
     }
   };
@@ -134,16 +147,22 @@ export class SkipController {
   constructor(
     ui: PlayerUI,
     initialSettings: ExtensionSettings,
-    onTimeSaved?: (seconds: number) => void
+    onTimeSaved?: (seconds: number) => void,
+    onHideNotices?: () => void
   ) {
     this.ui = ui;
     this.settings = initialSettings;
     this.onTimeSaved = onTimeSaved ?? null;
+    this.onHideNotices = onHideNotices ?? null;
     document.addEventListener("keydown", this.onKeyDown, { capture: true });
   }
 
   public setOnTimeSaved(cb: ((seconds: number) => void) | null): void {
     this.onTimeSaved = cb;
+  }
+
+  public setOnHideNotices(cb: (() => void) | null): void {
+    this.onHideNotices = cb;
   }
 
   public setMedia(media: HTMLMediaElement, mediaKey: string): void {
@@ -163,11 +182,13 @@ export class SkipController {
       }
       this.state = createInitialSkipState();
       this.dismissedManualIds.clear();
+      this.dismissedUpcomingIds.clear();
+      this.upcomingDecisions.clear();
       this.recordedSkippedRanges = [];
       this.pendingUserSeek = false;
       this.waiting = false;
       this.lastMonitorEmitAt = 0;
-      this.clearActiveNotice();
+      this.clearAllNotices();
     }
 
     this.media = media;
@@ -229,6 +250,9 @@ export class SkipController {
             if (this.dismissedManualIds.has(oldSeg.id)) {
               this.dismissedManualIds.add(nextSeg.id);
             }
+            if (this.dismissedUpcomingIds.has(oldSeg.id)) {
+              this.dismissedUpcomingIds.add(nextSeg.id);
+            }
             break;
           }
         }
@@ -238,8 +262,8 @@ export class SkipController {
       }
     }
 
-    if (this.activeNotice) {
-      const stillValid = this.activeNotice.segments.every((noticeSeg) =>
+    for (const notice of Array.from(this.notices.values())) {
+      const stillValid = notice.segments.every((noticeSeg) =>
         this.segments.some(
           (cur) =>
             cur.id === noticeSeg.id ||
@@ -248,7 +272,7 @@ export class SkipController {
         )
       );
       if (!stillValid) {
-        this.clearActiveNotice();
+        this.removeNoticeState(notice.id, false);
       }
     }
 
@@ -262,7 +286,7 @@ export class SkipController {
     this.adSuspended = suspended;
     if (suspended) {
       this.clearTimer();
-      this.clearActiveNotice();
+      this.clearAllNotices();
       this.ui.renderSegments([], 0, this.settings, []);
     } else {
       this.refreshOverlays();
@@ -273,13 +297,39 @@ export class SkipController {
 
   public setSettings(settings: ExtensionSettings): void {
     if (this.destroyed) return;
+    const prevShow = this.settings.showSkipNotice;
+    const prevAdvance = this.settings.advanceSkipNotice;
+    const prevMode = this.settings.noticeVisibilityMode;
+    const prevDur = this.settings.skipNoticeDurationSec;
     this.settings = settings;
     this.refreshOverlays();
+
     if (!settings.enabled) {
       this.clearTimer();
-      this.clearActiveNotice();
+      this.clearAllNotices();
       return;
     }
+
+    if (prevShow && !settings.showSkipNotice) {
+      for (const notice of Array.from(this.notices.values())) {
+        if (notice.kind === "skipped" || notice.kind === "upcoming") {
+          this.removeNoticeState(notice.id, false);
+        }
+      }
+    } else if (prevAdvance && !settings.advanceSkipNotice) {
+      for (const notice of Array.from(this.notices.values())) {
+        if (notice.kind === "upcoming") {
+          this.removeNoticeState(notice.id, false);
+        }
+      }
+    }
+
+    if (prevMode !== settings.noticeVisibilityMode || prevDur !== settings.skipNoticeDurationSec) {
+      for (const notice of this.notices.values()) {
+        this.presentNotice(notice);
+      }
+    }
+
     this.evaluate(false);
     this.scheduleNextTick();
   }
@@ -303,10 +353,12 @@ export class SkipController {
     this.lastMonitorEmitAt = 0;
     this.state = createInitialSkipState();
     this.dismissedManualIds.clear();
+    this.dismissedUpcomingIds.clear();
+    this.upcomingDecisions.clear();
     this.recordedSkippedRanges = [];
     this.pendingUserSeek = false;
     this.waiting = false;
-    this.clearActiveNotice();
+    this.clearAllNotices();
     this.refreshOverlays();
   }
 
@@ -320,9 +372,12 @@ export class SkipController {
     this.scannedRanges = [];
     this.playbackMonitor = null;
     this.onTimeSaved = null;
+    this.onHideNotices = null;
     this.recordedSkippedRanges = [];
     this.dismissedManualIds.clear();
-    this.activeNotice = null;
+    this.dismissedUpcomingIds.clear();
+    this.upcomingDecisions.clear();
+    this.notices.clear();
     this.ui.destroy();
   }
 
@@ -367,86 +422,189 @@ export class SkipController {
     return isEditableElement(target) || isEditableElement(document.activeElement);
   }
 
-  private isTimeInsideNoticeRange(time: number, notice: ActiveNoticeState): boolean {
+  private isTimeInsideNoticeRange(time: number, notice: ManagedNoticeState): boolean {
     if (notice.segments.length === 0) return false;
     const minStart = Math.min(...notice.segments.map((s) => s.start));
     const maxEnd = Math.max(...notice.segments.map((s) => s.end));
     return time >= minStart && time < maxEnd;
   }
 
-  private presentActiveNotice(): void {
-    if (!this.activeNotice) return;
-    this.ui.showSkipNotice({
-      kind: this.activeNotice.kind,
-      segments: this.activeNotice.segments,
-      durationSec: this.settings.skipNoticeDurationSec,
-      onAction: () => this.handleNoticePrimaryAction(),
-      onClose: () => this.dismissActiveNotice(),
-      onAutoClose: () => {
-        this.activeNotice = null;
-      },
-    });
+  private findNoticeCovering(segments: SponsorSegment[]): ManagedNoticeState | undefined {
+    const ids = new Set(segments.map((s) => s.id));
+    for (const notice of this.notices.values()) {
+      if (notice.segments.some((s) => ids.has(s.id))) {
+        return notice;
+      }
+    }
+    return undefined;
   }
 
-  private handleNoticePrimaryAction(): void {
-    if (this.destroyed || !this.media || !this.activeNotice) return;
-    const notice = this.activeNotice;
+  private allocateNoticeId(segments: SponsorSegment[]): string {
+    const existing = this.findNoticeCovering(segments);
+    if (existing) return existing.id;
+    const primaryId = segments[0]?.id ?? "notice";
+    if (!this.notices.has(primaryId)) return primaryId;
+    return `${primaryId}-${++this.noticeSeq}`;
+  }
+
+  private getPrimaryActionableNotice(): ManagedNoticeState | null {
+    const list = Array.from(this.notices.values());
+    if (list.length === 0) return null;
+    return list[list.length - 1];
+  }
+
+  private syncKeybindTarget(): void {
+    const target = this.getPrimaryActionableNotice();
+    this.ui.setNoticeKeybindTarget(target?.id ?? null);
+  }
+
+  private presentNotice(notice: ManagedNoticeState): void {
+    this.notices.set(notice.id, notice);
+    const keybindTarget = this.getPrimaryActionableNotice();
+    this.ui.showSkipNotice({
+      id: notice.id,
+      kind: notice.kind,
+      segments: notice.segments,
+      durationSec: this.settings.skipNoticeDurationSec,
+      visibilityMode: this.settings.noticeVisibilityMode,
+      showKeybindHint: keybindTarget?.id === notice.id,
+      media: this.media,
+      upcomingStart: notice.upcomingStart,
+      playbackEnd: notice.playbackEnd,
+      onAction: () => this.handleNoticePrimaryAction(notice.id),
+      onClose: () => this.handleNoticeClosedFromUi(notice.id),
+      onAutoClose: () => {
+        this.notices.delete(notice.id);
+        this.syncKeybindTarget();
+      },
+      onHideForever: () => {
+        this.notices.delete(notice.id);
+        this.syncKeybindTarget();
+        this.settings = { ...this.settings, showSkipNotice: false };
+        for (const other of Array.from(this.notices.values())) {
+          if (other.kind === "skipped" || other.kind === "upcoming") {
+            this.removeNoticeState(other.id, false);
+          }
+        }
+        this.onHideNotices?.();
+      },
+    });
+    this.syncKeybindTarget();
+  }
+
+  private removeNoticeState(id: string, immediate: boolean): void {
+    if (!this.notices.has(id)) return;
+    this.notices.delete(id);
+    this.ui.dismissSkipNotice(id, immediate);
+    this.syncKeybindTarget();
+  }
+
+  private handleNoticeClosedFromUi(id: string): void {
+    const notice = this.notices.get(id);
+    if (!notice) return;
+    if (notice.kind === "pending" || notice.kind === "undone") {
+      for (const seg of notice.segments) {
+        this.dismissedManualIds.add(seg.id);
+      }
+    } else if (notice.kind === "upcoming") {
+      for (const seg of notice.segments) {
+        this.dismissedUpcomingIds.add(seg.id);
+      }
+    }
+    this.notices.delete(id);
+    this.syncKeybindTarget();
+  }
+
+  private dismissNoticeById(id: string): void {
+    const notice = this.notices.get(id);
+    if (!notice) return;
+    if (notice.kind === "pending" || notice.kind === "undone") {
+      for (const seg of notice.segments) {
+        this.dismissedManualIds.add(seg.id);
+      }
+    } else if (notice.kind === "upcoming") {
+      for (const seg of notice.segments) {
+        this.dismissedUpcomingIds.add(seg.id);
+      }
+    }
+    this.removeNoticeState(id, false);
+  }
+
+  private clearAllNotices(): void {
+    this.notices.clear();
+    this.ui.clearNotices();
+    this.ui.setNoticeKeybindTarget(null);
+  }
+
+  private handleNoticePrimaryAction(id: string): void {
+    if (this.destroyed || !this.media) return;
+    const notice = this.notices.get(id);
+    if (!notice) return;
+
+    if (notice.kind === "upcoming") {
+      const segIds = notice.segments.map((s) => s.id);
+      this.upcomingDecisions.set(this.mediaKey, segIds, false);
+      const maxEnd = Math.max(...notice.segments.map((s) => s.end));
+      const updated: ManagedNoticeState = {
+        ...notice,
+        kind: "undone",
+        upcomingStart: undefined,
+        playbackEnd: maxEnd,
+        createdBeforeStart: true,
+      };
+      this.presentNotice(updated);
+      this.scheduleNextTick();
+      return;
+    }
 
     if (notice.kind === "pending" || notice.kind === "undone") {
       const fromTime = this.media.currentTime;
       const maxEnd = Math.max(...notice.segments.map((s) => s.end));
       const undoStartTime = Math.min(...notice.segments.map((s) => s.start));
       const target = clampSeekTarget(maxEnd, this.getDuration());
+      const segIds = notice.segments.map((s) => s.id);
+      this.upcomingDecisions.set(this.mediaKey, segIds, true);
 
-      this.recordSkippedSpan(fromTime, target);
-      this.activeNotice = {
+      this.recordSkippedSpan(Math.max(fromTime, undoStartTime), target);
+      const updated: ManagedNoticeState = {
+        id: notice.id,
         kind: "skipped",
         segments: notice.segments,
         undoStartTime,
         targetTime: target,
       };
       this.performExtensionSeek(this.media, target);
-      this.presentActiveNotice();
+      this.presentNotice(updated);
       this.scheduleNextTick();
       return;
     }
 
+    // Undo a completed skip
     this.state = markSegmentsUndone(this.state, notice.segments, this.segments);
     for (const seg of notice.segments) {
       this.dismissedManualIds.delete(seg.id);
     }
 
     const firstEnd = Math.min(...notice.segments.map((s) => s.end));
+    const maxEnd = Math.max(...notice.segments.map((s) => s.end));
     const safeInsideOffset = Math.min(
       0.05,
       Math.max(0.01, (firstEnd - notice.undoStartTime) / 4)
     );
     const undoTarget = Math.max(0, notice.undoStartTime + safeInsideOffset);
 
-    this.activeNotice = {
+    const updated: ManagedNoticeState = {
+      id: notice.id,
       kind: "undone",
       segments: notice.segments,
       undoStartTime: notice.undoStartTime,
       targetTime: notice.targetTime,
+      playbackEnd: maxEnd,
+      createdBeforeStart: false,
     };
     this.performExtensionSeek(this.media, undoTarget);
-    this.presentActiveNotice();
+    this.presentNotice(updated);
     this.scheduleNextTick();
-  }
-
-  private dismissActiveNotice(): void {
-    if (!this.activeNotice) return;
-    if (this.activeNotice.kind === "pending" || this.activeNotice.kind === "undone") {
-      for (const seg of this.activeNotice.segments) {
-        this.dismissedManualIds.add(seg.id);
-      }
-    }
-    this.clearActiveNotice();
-  }
-
-  private clearActiveNotice(): void {
-    this.activeNotice = null;
-    this.ui.clearNotices();
   }
 
   private isExtensionSeek(media: HTMLMediaElement): boolean {
@@ -474,8 +632,8 @@ export class SkipController {
     }
   }
 
-  private pruneDismissedManualIds(time: number): void {
-    if (this.dismissedManualIds.size === 0) return;
+  private pruneDismissedIds(time: number, leadWindowMediaSec: number): void {
+    if (this.dismissedManualIds.size === 0 && this.dismissedUpcomingIds.size === 0) return;
     const byId = new Map<string, SponsorSegment>();
     for (const seg of this.segments) {
       byId.set(seg.id, seg);
@@ -484,6 +642,38 @@ export class SkipController {
       const seg = byId.get(id);
       if (!seg || !isInsideHalfOpen(time, seg)) {
         this.dismissedManualIds.delete(id);
+      }
+    }
+    for (const id of Array.from(this.dismissedUpcomingIds)) {
+      const seg = byId.get(id);
+      if (!seg || time >= seg.start || time < seg.start - leadWindowMediaSec - 0.5) {
+        this.dismissedUpcomingIds.delete(id);
+      }
+    }
+  }
+
+  private pruneOutOfRangeNotices(time: number, leadWindowMediaSec: number): void {
+    for (const notice of Array.from(this.notices.values())) {
+      if (notice.kind === "upcoming") {
+        const start = notice.upcomingStart ?? notice.undoStartTime;
+        if (time < start - leadWindowMediaSec - 0.5 || time >= notice.targetTime) {
+          this.removeNoticeState(notice.id, false);
+        }
+      } else if (notice.kind === "pending") {
+        if (!this.isTimeInsideNoticeRange(time, notice)) {
+          this.removeNoticeState(notice.id, false);
+        }
+      } else if (notice.kind === "undone") {
+        const minStart = Math.min(...notice.segments.map((s) => s.start));
+        const maxEnd = Math.max(...notice.segments.map((s) => s.end));
+        const lowerBound = notice.createdBeforeStart
+          ? Math.max(0, minStart - leadWindowMediaSec - 0.5)
+          : minStart;
+        if (time < lowerBound || time >= maxEnd) {
+          this.removeNoticeState(notice.id, false);
+        } else if (notice.createdBeforeStart && time >= minStart) {
+          notice.createdBeforeStart = false;
+        }
       }
     }
   }
@@ -497,15 +687,15 @@ export class SkipController {
     const time = media.currentTime;
     if (!Number.isFinite(time)) return;
 
-    this.pruneDismissedManualIds(time);
+    const rate = Number.isFinite(media.playbackRate) && media.playbackRate > 0.01 ? media.playbackRate : 1;
+    const leadSec =
+      this.settings.showSkipNotice && this.settings.advanceSkipNotice
+        ? Math.max(1, this.settings.skipNoticeDurationBeforeSec)
+        : 0;
+    const leadWindowMediaSec = leadSec * rate;
 
-    if (
-      this.activeNotice &&
-      (this.activeNotice.kind === "pending" || this.activeNotice.kind === "undone") &&
-      !this.isTimeInsideNoticeRange(time, this.activeNotice)
-    ) {
-      this.clearActiveNotice();
-    }
+    this.pruneDismissedIds(time, leadWindowMediaSec);
+    this.pruneOutOfRangeNotices(time, leadWindowMediaSec);
 
     const duration = this.getDuration();
     const result = evaluateSkipStep({
@@ -524,75 +714,132 @@ export class SkipController {
     switch (result.directive.kind) {
       case "auto_skip": {
         const { segments: skippedSegments, targetTime, undoStartTime } = result.directive;
+        const skippedIds = skippedSegments.map((s) => s.id);
+
+        // If user clicked "Don't Skip" on the upcoming preview, honor it for this visit.
+        if (this.upcomingDecisions.consume(this.mediaKey, skippedIds)) {
+          this.state = markSegmentsUndone(this.state, skippedSegments, this.segments);
+          const maxEnd = Math.max(...skippedSegments.map((s) => s.end));
+          const noticeId = this.allocateNoticeId(skippedSegments);
+          this.presentNotice({
+            id: noticeId,
+            kind: "undone",
+            segments: skippedSegments,
+            undoStartTime,
+            targetTime,
+            playbackEnd: maxEnd,
+            createdBeforeStart: false,
+          });
+          break;
+        }
+
         this.recordSkippedSpan(time, targetTime);
-        this.activeNotice = {
-          kind: "skipped",
-          segments: skippedSegments,
-          undoStartTime,
-          targetTime,
-        };
+        const existingNotice = this.findNoticeCovering(skippedSegments);
         this.performExtensionSeek(media, targetTime);
-        this.presentActiveNotice();
+
+        if (this.settings.showSkipNotice) {
+          const noticeId = existingNotice?.id ?? this.allocateNoticeId(skippedSegments);
+          this.presentNotice({
+            id: noticeId,
+            kind: "skipped",
+            segments: skippedSegments,
+            undoStartTime,
+            targetTime,
+          });
+        } else if (existingNotice) {
+          this.removeNoticeState(existingNotice.id, true);
+        }
         break;
       }
 
       case "manual_prompt": {
         const seg = result.directive.segment;
         if (this.dismissedManualIds.has(seg.id)) {
-          if (
-            this.activeNotice &&
-            (this.activeNotice.kind === "pending" || this.activeNotice.kind === "undone") &&
-            this.activeNotice.segments.some((s) => s.id === seg.id)
-          ) {
-            this.clearActiveNotice();
+          const existing = this.findNoticeCovering([seg]);
+          if (existing && (existing.kind === "pending" || existing.kind === "undone")) {
+            this.removeNoticeState(existing.id, false);
           }
           break;
         }
-        if (
-          !isUserSeek &&
-          this.activeNotice?.kind === "skipped" &&
-          this.activeNotice.segments.some((s) => s.id === seg.id)
-        ) {
-          break;
-        }
-        if (
-          this.activeNotice?.kind === "undone" &&
-          this.activeNotice.segments.some((s) => s.id === seg.id)
-        ) {
-          break;
-        }
-        if (
-          this.activeNotice?.kind === "pending" &&
-          this.activeNotice.segments.length === 1 &&
-          this.activeNotice.segments[0].id === seg.id
-        ) {
-          break;
+
+        const existing = this.findNoticeCovering([seg]);
+        if (existing) {
+          if (!isUserSeek && existing.kind === "skipped") {
+            break;
+          }
+          if (existing.kind === "undone") {
+            break;
+          }
+          if (
+            existing.kind === "pending" &&
+            existing.segments.length === 1 &&
+            existing.segments[0].id === seg.id
+          ) {
+            break;
+          }
         }
 
-        this.activeNotice = {
+        const noticeId = this.allocateNoticeId([seg]);
+        this.presentNotice({
+          id: noticeId,
           kind: "pending",
           segments: [seg],
           undoStartTime: seg.start,
           targetTime: clampSeekTarget(seg.end, duration),
-        };
-        this.presentActiveNotice();
+          playbackEnd: seg.end,
+        });
         break;
       }
 
       case "none": {
-        if (
-          this.activeNotice &&
-          (this.activeNotice.kind === "pending" || this.activeNotice.kind === "undone")
-        ) {
-          const stillActionable = this.activeNotice.segments.some((s) => {
-            const action = getSegmentAction(s, this.settings);
-            return action === "auto" || action === "manual";
-          });
-          if (!stillActionable || !this.isTimeInsideNoticeRange(time, this.activeNotice)) {
-            this.clearActiveNotice();
+        for (const notice of Array.from(this.notices.values())) {
+          if (notice.kind === "pending" || (notice.kind === "undone" && !notice.createdBeforeStart)) {
+            const stillActionable = notice.segments.some((s) => {
+              const action = getSegmentAction(s, this.settings);
+              return action === "auto" || action === "manual";
+            });
+            if (!stillActionable || !this.isTimeInsideNoticeRange(time, notice)) {
+              this.removeNoticeState(notice.id, false);
+            }
           }
         }
         break;
+      }
+    }
+
+    // Check for upcoming advance skip preview (fires before auto-skip segments)
+    if (leadSec > 0) {
+      const upcoming = findUpcomingAutoSkipCandidate({
+        time: media.currentTime,
+        duration,
+        playbackRate: rate,
+        paused: media.paused,
+        waiting: this.waiting || media.seeking,
+        leadSec,
+        segments: this.segments,
+        settings: this.settings,
+        state: this.state,
+        isCancelled: (segs) =>
+          this.upcomingDecisions.isCancelled(
+            this.mediaKey,
+            segs.map((s) => s.id)
+          ),
+      });
+
+      if (upcoming) {
+        const anyDismissed = upcoming.segments.some((s) => this.dismissedUpcomingIds.has(s.id));
+        const existing = this.findNoticeCovering(upcoming.segments);
+        if (!anyDismissed && !existing) {
+          const noticeId = this.allocateNoticeId(upcoming.segments);
+          this.presentNotice({
+            id: noticeId,
+            kind: "upcoming",
+            segments: upcoming.segments,
+            undoStartTime: upcoming.startTime,
+            targetTime: upcoming.targetTime,
+            upcomingStart: upcoming.startTime,
+          });
+        }
       }
     }
   }
@@ -611,12 +858,18 @@ export class SkipController {
       return;
     }
 
+    const advanceLeadSec =
+      this.settings.showSkipNotice && this.settings.advanceSkipNotice
+        ? Math.max(0, this.settings.skipNoticeDurationBeforeSec)
+        : 0;
+
     const delayMs = computeNextBoundaryDelayMs(
       this.media.currentTime,
       this.media.playbackRate,
       this.media.paused,
       this.waiting,
-      this.segments
+      this.segments,
+      advanceLeadSec
     );
 
     this.timerId = window.setTimeout(() => {

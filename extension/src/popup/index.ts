@@ -44,6 +44,7 @@ import type {
   ExtensionSettings,
   InferenceBackendPreference,
   LocalUsageStats,
+  NoticeVisibilityMode,
   SegmentCategory,
   SkipAction,
   SponsorSegment,
@@ -273,12 +274,17 @@ async function initPopup(): Promise<void> {
   const inputCustomHead = byId<HTMLInputElement>("input-custom-head");
   const enabledSitesList = byId<HTMLElement>("enabled-sites-list");
 
+  const inputShowSkipNotice = byId<HTMLInputElement>("setting-show-skip-notice");
+  const inputAdvanceSkipNotice = byId<HTMLInputElement>("setting-advance-skip-notice");
+  const selectNoticeVisibility = byId<HTMLSelectElement>("setting-notice-visibility");
+  const inputNoticeBeforeDuration = byId<HTMLInputElement>("setting-notice-before-duration");
+  const inputNoticeDuration = byId<HTMLInputElement>("setting-notice-duration");
+
   const inputEnabled = byId<HTMLInputElement>("setting-enabled");
   const inputPauseOnBattery = byId<HTMLInputElement>("setting-pause-on-battery");
   const inputAutoAnalyze = byId<HTMLInputElement>("setting-auto-analyze");
   const inputSpeculativePrefetch = byId<HTMLInputElement>("setting-speculative-prefetch");
   const inputSkipOnSeek = byId<HTMLInputElement>("setting-skip-on-seek");
-  const inputNoticeDuration = byId<HTMLInputElement>("setting-notice-duration");
   const inputCacheTtl = byId<HTMLInputElement>("setting-cache-ttl");
 
   const btnSaveSettings = byId<HTMLButtonElement>("btn-save-settings");
@@ -388,6 +394,12 @@ async function initPopup(): Promise<void> {
     inputPauseOnBattery.checked = settings.pauseOnBattery;
     inputSpeculativePrefetch.checked = settings.speculativePrefetch;
     inputSkipOnSeek.checked = settings.skipOnSeekToSegment;
+    inputShowSkipNotice.checked = settings.showSkipNotice;
+    inputAdvanceSkipNotice.checked = settings.advanceSkipNotice;
+    selectNoticeVisibility.value = settings.noticeVisibilityMode ?? DEFAULT_SETTINGS.noticeVisibilityMode;
+    inputNoticeBeforeDuration.value = String(
+      Math.max(1, Math.min(10, Math.round(settings.skipNoticeDurationBeforeSec)))
+    );
     inputNoticeDuration.value = String(
       Math.max(1, Math.min(15, Math.round(settings.skipNoticeDurationSec)))
     );
@@ -644,6 +656,15 @@ async function initPopup(): Promise<void> {
       0.4,
       Math.min(0.95, Number(inputOtherThreshold.value) || DEFAULT_SETTINGS.otherThreshold)
     );
+    const skipNoticeDurationBeforeSec = Math.max(
+      1,
+      Math.min(
+        10,
+        Math.round(
+          Number(inputNoticeBeforeDuration.value) || DEFAULT_SETTINGS.skipNoticeDurationBeforeSec
+        )
+      )
+    );
     const skipNoticeDurationSec = Math.max(
       1,
       Math.min(15, Math.round(Number(inputNoticeDuration.value) || DEFAULT_SETTINGS.skipNoticeDurationSec))
@@ -668,7 +689,11 @@ async function initPopup(): Promise<void> {
       pauseOnBattery: inputPauseOnBattery.checked,
       speculativePrefetch: inputSpeculativePrefetch.checked,
       skipOnSeekToSegment: inputSkipOnSeek.checked,
+      showSkipNotice: inputShowSkipNotice.checked,
+      advanceSkipNotice: inputAdvanceSkipNotice.checked,
+      skipNoticeDurationBeforeSec,
       skipNoticeDurationSec,
+      noticeVisibilityMode: selectNoticeVisibility.value as NoticeVisibilityMode,
       cacheTtlHours,
       categories,
     };

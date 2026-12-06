@@ -264,7 +264,67 @@
             <div id="enabled-sites-list" class="enabled-sites-list"></div>
           </section>
 
-          <!-- Section 6: General -->
+          <!-- Section 6: Skip Notices -->
+          <section class="settings-section">
+            <h2 class="section-heading">Skip Notices</h2>
+
+            <label
+              class="checkbox-row"
+              title="Show a bottom-right card when an automatic skip triggers so you can Undo with one click or Enter."
+            >
+              <input type="checkbox" id="setting-show-skip-notice" checked />
+              <span>Show notice on auto-skip</span>
+            </label>
+
+            <label
+              class="checkbox-row"
+              title="Show a countdown notice shortly before an automatic skip so you can cancel it in advance."
+            >
+              <input type="checkbox" id="setting-advance-skip-notice" checked />
+              <span>Preview notice before auto-skip</span>
+            </label>
+
+            <div class="field">
+              <label class="field-label" for="setting-notice-visibility">Notice Style</label>
+              <select id="setting-notice-visibility" class="select">
+                <option value="faded-auto">Faded &amp; compact for auto-skip (Default)</option>
+                <option value="faded-all">Faded &amp; compact for all notices</option>
+                <option value="mini-auto">Compact for auto-skip</option>
+                <option value="mini-all">Compact for all notices</option>
+                <option value="full">Full size (expanded details)</option>
+              </select>
+            </div>
+
+            <div class="field-grid-2">
+              <div class="field">
+                <label class="field-label" for="setting-notice-before-duration">Preview Lead (sec)</label>
+                <input
+                  type="number"
+                  id="setting-notice-before-duration"
+                  class="input"
+                  min="1"
+                  max="10"
+                  step="1"
+                  value="3"
+                />
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="setting-notice-duration">Undo Notice (sec)</label>
+                <input
+                  type="number"
+                  id="setting-notice-duration"
+                  class="input"
+                  min="1"
+                  max="15"
+                  step="1"
+                  value="4"
+                />
+              </div>
+            </div>
+          </section>
+
+          <!-- Section 7: General -->
           <section class="settings-section">
             <h2 class="section-heading">General</h2>
 
@@ -296,32 +356,17 @@
               <span>Auto-skip on manual seek</span>
             </label>
 
-            <div class="field-grid-2">
-              <div class="field">
-                <label class="field-label" for="setting-notice-duration">Undo Notice (sec)</label>
-                <input
-                  type="number"
-                  id="setting-notice-duration"
-                  class="input"
-                  min="1"
-                  max="15"
-                  step="1"
-                  value="4"
-                />
-              </div>
-
-              <div class="field">
-                <label class="field-label" for="setting-cache-ttl">Cache TTL (hours)</label>
-                <input
-                  type="number"
-                  id="setting-cache-ttl"
-                  class="input"
-                  min="0"
-                  max="720"
-                  step="1"
-                  value="168"
-                />
-              </div>
+            <div class="field">
+              <label class="field-label" for="setting-cache-ttl">Cache TTL (hours)</label>
+              <input
+                type="number"
+                id="setting-cache-ttl"
+                class="input"
+                min="0"
+                max="720"
+                step="1"
+                value="168"
+              />
             </div>
           </section>
         </div>

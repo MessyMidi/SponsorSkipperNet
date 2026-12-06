@@ -82,7 +82,7 @@ import type {
   TriggerContentActionRequest,
 } from "../shared/messages";
 import { isSiteEnabled } from "../shared/site-access";
-import { loadSettings } from "../shared/storage";
+import { loadSettings, saveSettings } from "../shared/storage";
 import type {
   ActiveInferenceBackend,
   AnalysisPhase,
@@ -650,6 +650,10 @@ function bootstrap(): void {
     toEffectiveSettings(DEFAULT_SETTINGS),
     (seconds) => {
       void sendRuntimeMessage({ type: "RECORD_SKIPPED_TIME", seconds });
+    },
+    () => {
+      currentSettings = { ...currentSettings, showSkipNotice: false };
+      void saveSettings({ showSkipNotice: false }).catch(() => undefined);
     }
   );
 

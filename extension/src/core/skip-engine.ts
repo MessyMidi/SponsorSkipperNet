@@ -242,21 +242,107 @@ export function evaluateSkipStep(input: EvaluateInput): EvaluateResult {
   return { nextState: { visits: nextVisits }, directive: { kind: "none" } };
 }
 
+export interface UpcomingSkipCandidate {
+  segments: SponsorSegment[];
+  startTime: number;
+  targetTime: number;
+}
+
 /**
- * Adaptive boundary timer that sleeps 8..100ms depending on distance to the next segment edge,
- * keeping playback boundary accuracy sharp without busy-spinning or stalling in background tabs.
+ * Find the earliest upcoming auto-skip segment chain starting within the configured
+ * advance-notice lead window `(time, time + leadSec * playbackRate]`.
+ */
+export function findUpcomingAutoSkipCandidate(input: {
+  time: number;
+  duration: number;
+  playbackRate: number;
+  paused: boolean;
+  waiting: boolean;
+  leadSec: number;
+  segments: SponsorSegment[];
+  settings: ExtensionSettings;
+  state: SkipEngineState;
+  isCancelled?: (segments: SponsorSegment[]) => boolean;
+}): UpcomingSkipCandidate | null {
+  const {
+    time,
+    duration,
+    playbackRate,
+    paused,
+    waiting,
+    leadSec,
+    segments,
+    settings,
+    state,
+    isCancelled,
+  } = input;
+
+  if (!settings.enabled || !settings.advanceSkipNotice || !settings.showSkipNotice) {
+    return null;
+  }
+  if (paused || waiting || segments.length === 0 || leadSec <= 0) {
+    return null;
+  }
+
+  const rate = Number.isFinite(playbackRate) && playbackRate > 0.01 ? playbackRate : 1;
+  const windowMediaSec = leadSec * rate;
+  const isFullVideoAdGuard = (spanSec: number): boolean =>
+    Number.isFinite(duration) && duration >= 30 && spanSec / duration >= 0.75;
+
+  const eligibleAuto = segments
+    .filter((s) => {
+      if (getSegmentAction(s, settings) !== "auto") return false;
+      const v = state.visits[s.id];
+      return !v?.excludedByUndo && !v?.manualOnlyThisVisit && !v?.autoSkippedThisVisit;
+    })
+    .sort((a, b) => a.start - b.start);
+
+  for (const seg of eligibleAuto) {
+    if (seg.start <= time) continue;
+    if (seg.start - time > windowMediaSec) break;
+
+    const merged = mergeChainedAutoSkips(seg, eligibleAuto);
+    const minStart = Math.min(...merged.map((s) => s.start));
+    const maxEnd = Math.max(...merged.map((s) => s.end));
+    const targetTime = clampSeekTarget(maxEnd, duration);
+    if (isFullVideoAdGuard(maxEnd - minStart) || targetTime <= minStart + 0.15) {
+      continue;
+    }
+    if (isCancelled?.(merged)) {
+      continue;
+    }
+    return {
+      segments: merged,
+      startTime: minStart,
+      targetTime,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Adaptive boundary timer that sleeps 8..100ms depending on distance to the next segment edge
+ * (including advance-notice lead edges when enabled), keeping playback boundary accuracy sharp
+ * without busy-spinning or stalling in background tabs.
  */
 export function computeNextBoundaryDelayMs(
   time: number,
   playbackRate: number,
   paused: boolean,
   waiting: boolean,
-  segments: SponsorSegment[]
+  segments: SponsorSegment[],
+  advanceLeadSec = 0
 ): number {
   if (paused || waiting || segments.length === 0) return 120;
   const rate = playbackRate > 0 ? playbackRate : 1;
+  const leadMediaSec = advanceLeadSec > 0 ? advanceLeadSec * rate : 0;
   let nextEdge = Infinity;
   for (const s of segments) {
+    if (leadMediaSec > 0) {
+      const previewStart = s.start - leadMediaSec;
+      if (previewStart > time && previewStart < nextEdge) nextEdge = previewStart;
+    }
     if (s.start > time && s.start < nextEdge) nextEdge = s.start;
     if (s.end > time && s.end < nextEdge) nextEdge = s.end;
   }

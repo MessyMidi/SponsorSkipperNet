@@ -78,7 +78,11 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   sponsorThreshold: 0.85,
   otherThreshold: 0.65,
   skipOnSeekToSegment: false,
+  showSkipNotice: true,
+  advanceSkipNotice: true,
+  skipNoticeDurationBeforeSec: 3,
   skipNoticeDurationSec: 4,
+  noticeVisibilityMode: "faded-auto",
   cacheTtlHours: 168,
   categories: getDefaultCategoryActions(),
 };

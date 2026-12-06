@@ -4,6 +4,7 @@ import {
   computeNextBoundaryDelayMs,
   createInitialSkipState,
   evaluateSkipStep,
+  findUpcomingAutoSkipCandidate,
   markSegmentsUndone,
 } from "../src/core/skip-engine";
 import { DEFAULT_SETTINGS } from "../src/shared/categories";
@@ -207,5 +208,43 @@ describe("skip-engine", () => {
       state: createInitialSkipState(),
     });
     expect(res.directive.kind).toBe("manual_prompt");
+  });
+
+  it("detects upcoming auto-skip chains within the lead window and schedules wakeups", () => {
+    const seg = makeSeg({ id: "up-1", start: 60, end: 90 });
+    const settings = makeSettings({ advanceSkipNotice: true, skipNoticeDurationBeforeSec: 3 });
+    const state = createInitialSkipState();
+
+    expect(
+      findUpcomingAutoSkipCandidate({
+        time: 55,
+        duration: 300,
+        playbackRate: 1,
+        paused: false,
+        waiting: false,
+        leadSec: 3,
+        segments: [seg],
+        settings,
+        state,
+      })
+    ).toBeNull();
+
+    const candidate = findUpcomingAutoSkipCandidate({
+      time: 57.5,
+      duration: 300,
+      playbackRate: 1,
+      paused: false,
+      waiting: false,
+      leadSec: 3,
+      segments: [seg],
+      settings,
+      state,
+    });
+    expect(candidate).not.toBeNull();
+    expect(candidate?.startTime).toBe(60);
+    expect(candidate?.targetTime).toBe(90);
+
+    // Boundary scheduler wakes right at preview start (60 - 3 = 57)
+    expect(computeNextBoundaryDelayMs(56.97, 1, false, false, [seg], 3)).toBe(30);
   });
 });

@@ -1,4 +1,5 @@
 import { formatTimeMMSS } from "../core/format";
+import type { NoticeKind } from "../core/notice-model";
 import {
   type DiscoveredProgressBar,
   findProgressBar,
@@ -12,67 +13,9 @@ import type {
   SponsorSegment,
   TimeRange,
 } from "../shared/types";
+import { SkipNoticeStack, type SkipNoticeOptions } from "./skip-notice-stack";
 
-export type NoticeKind = "skipped" | "pending" | "undone";
-
-export interface SkipNoticeOptions {
-  kind: NoticeKind;
-  segments: SponsorSegment[];
-  durationSec: number;
-  onAction: () => void;
-  onClose: () => void;
-  onAutoClose: () => void;
-}
-
-interface ActiveNoticeView {
-  element: HTMLElement;
-  iconSvg: SVGSVGElement;
-  titleEl: HTMLElement;
-  actionBtn: HTMLButtonElement;
-  countdownEl: HTMLElement;
-  detailEl: HTMLElement;
-  kind: NoticeKind;
-  onAction: () => void;
-  onClose: () => void;
-  onAutoClose: () => void;
-  remainingMs: number;
-  lastTickAt: number;
-  paused: boolean;
-  lastCountdownText: string;
-  rafId: number | null;
-}
-
-const SVG_NS = "http://www.w3.org/2000/svg";
-const SHIELD_SKIP_PATH =
-  "M12 2L4 5.4V11.2C4 16.4 7.4 21.1 12 22.5C16.6 21.1 20 16.4 20 11.2V5.4L12 2ZM8.5 8.2L13.3 11.5L8.5 14.8V8.2ZM14.2 8.2H15.8V14.8H14.2V8.2Z";
-
-function createShieldSkipSvg(size: number, className: string, fillColor?: string): SVGSVGElement {
-  const svg = document.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("width", String(size));
-  svg.setAttribute("height", String(size));
-  svg.setAttribute("aria-hidden", "true");
-  svg.setAttribute("class", className);
-  if (fillColor) {
-    svg.style.fill = fillColor;
-  }
-  const path = document.createElementNS(SVG_NS, "path");
-  path.setAttribute("d", SHIELD_SKIP_PATH);
-  path.setAttribute("fill-rule", "evenodd");
-  path.setAttribute("clip-rule", "evenodd");
-  svg.appendChild(path);
-  return svg;
-}
-
-function preventFocusSteal(el: HTMLElement): void {
-  el.addEventListener(
-    "mousedown",
-    (e) => {
-      e.preventDefault();
-    },
-    { capture: true }
-  );
-}
+export type { NoticeKind, SkipNoticeOptions };
 
 function ensureRelativePosition(el: HTMLElement): void {
   try {
@@ -90,6 +33,7 @@ export class PlayerUI {
   private container: HTMLElement | null = null;
   private discoveredBar: DiscoveredProgressBar | null = null;
   private readonly correlationTracker = new TimelineCorrelationTracker();
+  private readonly noticeStack = new SkipNoticeStack();
 
   private overlayList: HTMLUListElement | null = null;
   private secondaryOverlays: HTMLUListElement[] = [];
@@ -97,19 +41,16 @@ export class PlayerUI {
   private fallbackPlayhead: HTMLElement | null = null;
   private hoverTarget: HTMLElement | null = null;
   private tooltipEl: HTMLElement | null = null;
-  private noticeStack: HTMLElement | null = null;
 
   private resizeObserver: ResizeObserver | null = null;
   private mutationObserver: MutationObserver | null = null;
   private healScheduled = false;
-  private isCompact = false;
   private lastDiscoveryAt = 0;
 
   private visibleSegments: SponsorSegment[] = [];
   private scannedRanges: TimeRange[] = [];
   private lastDuration = 0;
   private lastSettings: ExtensionSettings | null = null;
-  private activeNotice: ActiveNoticeView | null = null;
 
   private readonly handleTrackMouseMove = (event: MouseEvent): void => {
     this.updateHoverTooltip(event);
@@ -137,22 +78,8 @@ export class PlayerUI {
     }
 
     const container = resolvePlayerContainer(media);
-    const containerChanged = container !== this.container;
     this.container = container;
-
-    // Only keep an existing notice stack synced if a notice is currently active;
-    // avoid mutating host DOM before any overlay/notice actually needs to be shown.
-    if (this.activeNotice) {
-      if (containerChanged) {
-        this.mountNoticeStack();
-      } else {
-        this.ensureNoticeStackMounted();
-      }
-      this.updateNoticeStackLayout();
-    } else if (containerChanged && this.noticeStack) {
-      this.noticeStack.remove();
-      this.noticeStack = null;
-    }
+    this.noticeStack.updateHost(container, media, this.discoveredBar);
 
     this.attachObservers(container, media);
 
@@ -206,117 +133,26 @@ export class PlayerUI {
   public showSkipNotice(options: SkipNoticeOptions): void {
     if (options.segments.length === 0) return;
 
-    this.ensureNoticeStackMounted();
-    if (!this.noticeStack) return;
-
-    this.updateNoticeStackLayout();
-
-    const existing = this.activeNotice;
-    if (existing && existing.element.isConnected) {
-      this.updateActiveNoticeInPlace(existing, options);
-      return;
+    if ((!this.container || !this.container.isConnected) && this.media?.isConnected) {
+      this.container = resolvePlayerContainer(this.media);
     }
-
-    this.clearNotices();
-
-    const bar = document.createElement("div");
-    bar.className = "ssn-notice-bar";
-    bar.dataset.ssnOwned = "true";
-    bar.addEventListener("click", (e) => e.stopPropagation());
-    bar.addEventListener("dblclick", (e) => e.stopPropagation());
-
-    const row = document.createElement("div");
-    row.className = "ssn-notice-row";
-
-    const iconSvg = createShieldSkipSvg(18, "ssn-notice-icon");
-
-    const titleEl = document.createElement("span");
-    titleEl.className = "ssn-notice-title";
-
-    const actionWrap = document.createElement("span");
-    actionWrap.className = "ssn-notice-action-wrap";
-
-    const actionBtn = document.createElement("button");
-    actionBtn.type = "button";
-    actionBtn.className = "ssn-notice-action";
-    preventFocusSteal(actionBtn);
-    actionBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      this.activeNotice?.onAction();
+    this.noticeStack.updateHost(this.container, this.media, this.discoveredBar);
+    this.noticeStack.upsertNotice({
+      ...options,
+      media: options.media ?? this.media,
     });
-    actionWrap.appendChild(actionBtn);
+  }
 
-    const countdownEl = document.createElement("span");
-    countdownEl.className = "ssn-notice-countdown ssn-hidden";
+  public dismissSkipNotice(id: string, immediate = false): void {
+    this.noticeStack.dismissNotice(id, immediate);
+  }
 
-    const closeBtn = document.createElement("button");
-    closeBtn.type = "button";
-    closeBtn.className = "ssn-notice-close";
-    closeBtn.setAttribute("aria-label", "Dismiss notice");
-    closeBtn.textContent = "×";
-    preventFocusSteal(closeBtn);
-    closeBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      this.activeNotice?.onClose();
-    });
-
-    row.append(iconSvg, titleEl, actionWrap, countdownEl, closeBtn);
-
-    const detailEl = document.createElement("div");
-    detailEl.className = "ssn-notice-detail";
-
-    bar.append(row, detailEl);
-    this.noticeStack.appendChild(bar);
-
-    const view: ActiveNoticeView = {
-      element: bar,
-      iconSvg,
-      titleEl,
-      actionBtn,
-      countdownEl,
-      detailEl,
-      kind: options.kind,
-      onAction: options.onAction,
-      onClose: options.onClose,
-      onAutoClose: options.onAutoClose,
-      remainingMs: 0,
-      lastTickAt: performance.now(),
-      paused: false,
-      lastCountdownText: "",
-      rafId: null,
-    };
-
-    bar.addEventListener("mouseenter", () => {
-      if (this.activeNotice !== view) return;
-      view.paused = true;
-      if (view.kind === "skipped") {
-        this.syncCountdownDisplay(view);
-      }
-    });
-
-    bar.addEventListener("mouseleave", () => {
-      if (this.activeNotice !== view) return;
-      view.paused = false;
-      view.lastTickAt = performance.now();
-      if (view.kind === "skipped") {
-        this.syncCountdownDisplay(view);
-      }
-    });
-
-    this.activeNotice = view;
-    this.updateActiveNoticeInPlace(view, options);
+  public setNoticeKeybindTarget(id: string | null): void {
+    this.noticeStack.setKeybindTarget(id);
   }
 
   public clearNotices(): void {
-    if (this.activeNotice) {
-      if (this.activeNotice.rafId !== null) {
-        window.cancelAnimationFrame(this.activeNotice.rafId);
-      }
-      this.activeNotice.element.remove();
-      this.activeNotice = null;
-    }
-    this.noticeStack?.remove();
-    this.noticeStack = null;
+    this.noticeStack.clearAll();
   }
 
   public destroy(): void {
@@ -324,20 +160,18 @@ export class PlayerUI {
       document.removeEventListener("fullscreenchange", this.handleFullscreenChange);
       this.fullscreenListenerAttached = false;
     }
-    this.clearNotices();
+    this.noticeStack.destroy();
     this.detachObservers();
     this.detachHoverTarget();
     this.overlayList?.remove();
     this.clearSecondaryOverlays();
     this.fallbackBar?.remove();
     this.tooltipEl?.remove();
-    this.noticeStack?.remove();
 
     this.overlayList = null;
     this.fallbackBar = null;
     this.fallbackPlayhead = null;
     this.tooltipEl = null;
-    this.noticeStack = null;
     this.media = null;
     this.container = null;
     this.discoveredBar = null;
@@ -376,19 +210,13 @@ export class PlayerUI {
     const resolvedContainer = resolvePlayerContainer(this.media);
     if (!resolvedContainer || !resolvedContainer.isConnected) return;
 
-    if (resolvedContainer !== this.container) {
+    const containerChanged = resolvedContainer !== this.container;
+    if (containerChanged) {
       this.container = resolvedContainer;
       this.attachObservers(resolvedContainer, this.media);
-      if (this.activeNotice) {
-        this.mountNoticeStack();
-        this.updateNoticeStackLayout();
-      } else if (this.noticeStack) {
-        this.noticeStack.remove();
-        this.noticeStack = null;
-      }
     }
 
-    const bonuses = this.correlationTracker.sampleContainer(this.container, this.media);
+    const bonuses = this.correlationTracker.sampleContainer(resolvedContainer, this.media);
     const next = findProgressBar(this.media, { correlationBonuses: bonuses });
 
     const prevSec = this.discoveredBar?.secondaryBars ?? [];
@@ -406,6 +234,9 @@ export class PlayerUI {
       secChanged;
 
     this.discoveredBar = next;
+    if (containerChanged || changed) {
+      this.noticeStack.updateHost(this.container, this.media, this.discoveredBar);
+    }
     if (changed && renderOnChange) {
       this.renderSegmentBars();
     }
@@ -418,43 +249,6 @@ export class PlayerUI {
       this.lastDuration > 0 &&
       this.scannedRanges.length > 0
     );
-  }
-
-  private mountNoticeStack(): void {
-    this.noticeStack?.remove();
-    if (!this.container) {
-      this.clearNotices();
-      this.noticeStack = null;
-      return;
-    }
-    ensureRelativePosition(this.container);
-    const stack = document.createElement("div");
-    stack.className = "ssn-notice-stack";
-    stack.dataset.ssnOwned = "true";
-    if (this.activeNotice) {
-      stack.appendChild(this.activeNotice.element);
-    }
-    this.container.appendChild(stack);
-    this.noticeStack = stack;
-  }
-
-  private ensureNoticeStackMounted(): void {
-    if (!this.container || !this.container.isConnected) {
-      if (this.media && this.media.isConnected) {
-        this.container = resolvePlayerContainer(this.media);
-      }
-    }
-    if (!this.container || !this.container.isConnected) return;
-    ensureRelativePosition(this.container);
-
-    if (!this.noticeStack) {
-      this.noticeStack = document.createElement("div");
-      this.noticeStack.className = "ssn-notice-stack";
-      this.noticeStack.dataset.ssnOwned = "true";
-    }
-    if (this.noticeStack.parentElement !== this.container) {
-      this.container.appendChild(this.noticeStack);
-    }
   }
 
   private computeMediaFrameInContainer(): {
@@ -491,134 +285,6 @@ export class PlayerUI {
       availableWidth > 0 ? Math.min(mediaRect.width, availableWidth) : mediaRect.width;
 
     return { leftPx, bottomPx, widthPx, hasMediaBox: true };
-  }
-
-  private updateNoticeStackLayout(): void {
-    if (!this.noticeStack || !this.container) return;
-    const refRect =
-      this.media && this.media.isConnected && this.media.getBoundingClientRect().height > 0
-        ? this.media.getBoundingClientRect()
-        : this.container.getBoundingClientRect();
-    const nextCompact = refRect.width > 0 && (refRect.width <= 480 || refRect.height <= 270);
-    const frame = this.computeMediaFrameInContainer();
-    const baseBottomPx = nextCompact ? 50 : 72;
-    let bottomPx = baseBottomPx + (frame.hasMediaBox ? Math.round(frame.bottomPx) : 0);
-
-    // Keep notice bar cleanly above the native progress bar when it sits higher (e.g. YouTube tall bottom chrome)
-    const barEl = this.discoveredBar?.barElement;
-    if (barEl && barEl.isConnected && !this.discoveredBar?.isFallback) {
-      const containerRect = this.container.getBoundingClientRect();
-      const barRect = barEl.getBoundingClientRect();
-      if (containerRect.height > 0 && barRect.height > 0 && barRect.top >= containerRect.top) {
-        const barTopFromBottom = containerRect.bottom - barRect.top;
-        if (barTopFromBottom > 0 && barTopFromBottom < containerRect.height * 0.45) {
-          bottomPx = Math.max(bottomPx, Math.round(barTopFromBottom + 14));
-        }
-      }
-    }
-
-    this.noticeStack.style.bottom = `${bottomPx}px`;
-    this.noticeStack.classList.toggle("ssn-compact", nextCompact);
-
-    if (nextCompact !== this.isCompact) {
-      this.isCompact = nextCompact;
-      if (this.activeNotice) {
-        this.activeNotice.actionBtn.textContent = this.formatActionButtonLabel(
-          this.activeNotice.kind
-        );
-      }
-    }
-  }
-
-  private formatActionButtonLabel(kind: NoticeKind): string {
-    const suffix = this.isCompact ? "" : " (Enter)";
-    switch (kind) {
-      case "pending":
-        return `Skip${suffix}`;
-      case "skipped":
-        return `Undo${suffix}`;
-      case "undone":
-        return `Re-skip${suffix}`;
-    }
-  }
-
-  private updateActiveNoticeInPlace(view: ActiveNoticeView, options: SkipNoticeOptions): void {
-    if (view.rafId !== null) {
-      window.cancelAnimationFrame(view.rafId);
-      view.rafId = null;
-    }
-
-    view.kind = options.kind;
-    view.onAction = options.onAction;
-    view.onClose = options.onClose;
-    view.onAutoClose = options.onAutoClose;
-
-    const primary = options.segments[0];
-    const primaryMeta = CATEGORY_MAP[primary.category];
-    const uniqueNames = Array.from(
-      new Set(options.segments.map((s) => CATEGORY_MAP[s.category]?.shortName ?? s.category))
-    );
-    const catLabel = uniqueNames.join(" + ");
-
-    view.iconSvg.style.fill = primaryMeta?.color ?? "#00d400";
-    view.titleEl.textContent =
-      options.kind === "skipped" ? `Skipped ${catLabel}` : `Skip ${catLabel}?`;
-    view.actionBtn.textContent = this.formatActionButtonLabel(options.kind);
-
-    const minStart = Math.min(...options.segments.map((s) => s.start));
-    const maxEnd = Math.max(...options.segments.map((s) => s.end));
-    const timeRange = `${formatTimeMMSS(minStart)} - ${formatTimeMMSS(maxEnd)}`;
-    const reasonText = options.segments
-      .map((s) => s.reason.trim())
-      .filter(Boolean)
-      .join("; ");
-    view.detailEl.textContent = reasonText ? `${timeRange} · ${reasonText}` : timeRange;
-
-    if (options.kind === "skipped") {
-      view.element.classList.add("ssn-notice-faded");
-      const totalMs = Math.max(1500, Math.round(options.durationSec * 1000));
-      view.remainingMs = totalMs;
-      view.lastTickAt = performance.now();
-      view.paused = view.element.matches(":hover");
-      view.lastCountdownText = "";
-      view.countdownEl.classList.remove("ssn-hidden");
-      this.syncCountdownDisplay(view);
-
-      const tick = (now: number): void => {
-        if (this.activeNotice !== view || view.kind !== "skipped") return;
-        if (!view.paused) {
-          const elapsed = Math.max(0, now - view.lastTickAt);
-          view.remainingMs -= elapsed;
-        }
-        view.lastTickAt = now;
-
-        if (view.remainingMs <= 0) {
-          const onAutoClose = view.onAutoClose;
-          this.clearNotices();
-          onAutoClose();
-          return;
-        }
-
-        this.syncCountdownDisplay(view);
-        view.rafId = window.requestAnimationFrame(tick);
-      };
-
-      view.rafId = window.requestAnimationFrame(tick);
-    } else {
-      view.element.classList.remove("ssn-notice-faded");
-      view.countdownEl.classList.add("ssn-hidden");
-      view.lastCountdownText = "";
-    }
-  }
-
-  private syncCountdownDisplay(view: ActiveNoticeView): void {
-    const nextText = view.paused
-      ? "❚❚"
-      : `${Math.max(1, Math.ceil(view.remainingMs / 1000))}s`;
-    if (nextText !== view.lastCountdownText) {
-      view.lastCountdownText = nextText;
-      view.countdownEl.textContent = nextText;
-    }
   }
 
   private computeVisibleSegments(
@@ -953,10 +619,7 @@ export class PlayerUI {
     window.requestAnimationFrame(() => {
       this.healScheduled = false;
       if (!this.container || !this.container.isConnected) return;
-      if (this.activeNotice) {
-        this.ensureNoticeStackMounted();
-        this.updateNoticeStackLayout();
-      }
+      this.noticeStack.syncLayout();
       if (this.fallbackBar?.isConnected) {
         this.positionFallbackBar();
       }

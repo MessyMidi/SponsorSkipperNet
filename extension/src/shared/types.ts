@@ -54,6 +54,13 @@ export interface MediaIdentity {
 export type InferenceBackendPreference = "auto" | "webgpu" | "wasm";
 export type ActiveInferenceBackend = "webgpu" | "wasm" | "unknown";
 
+export type NoticeVisibilityMode =
+  | "full"
+  | "mini-auto"
+  | "mini-all"
+  | "faded-auto"
+  | "faded-all";
+
 export interface LocalUsageStats {
   totalVideosScanned: number;
   totalAudioSecScanned: number;
@@ -80,7 +87,11 @@ export interface ExtensionSettings {
   sponsorThreshold: number; // Default 0.85 (V2.2-Lite balanced-safe; 0.88-0.90 ultra-safe)
   otherThreshold: number; // Default 0.65 for selfpromo/interaction/intro/outro
   skipOnSeekToSegment: boolean;
+  showSkipNotice: boolean;
+  advanceSkipNotice: boolean;
+  skipNoticeDurationBeforeSec: number;
   skipNoticeDurationSec: number;
+  noticeVisibilityMode: NoticeVisibilityMode;
   cacheTtlHours: number;
   categories: Record<SegmentCategory, SkipAction>;
 }
