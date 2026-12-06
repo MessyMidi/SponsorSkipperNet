@@ -1,0 +1,26 @@
+{
+  "name": "sponsorskippernet-extension",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "100% local offline Chromium MV3 extension to detect and skip sponsor/ad segments in any HTML5 video or audio stream via local ONNX WebGPU/WASM",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:dev": "node scripts/build.mjs --dev",
+    "watch": "node scripts/build.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "icons": "node scripts/generate-icons.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.303",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "happy-dom": "^17.4.4",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  },
+  "dependencies": {
+    "onnxruntime-web": "^1.31.1"
+  }
+}
