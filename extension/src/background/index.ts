@@ -491,10 +491,12 @@ async function getBuiltinHeadVersion(): Promise<string> {
       const meta = (await resp.json()) as {
         arch?: string;
         trained_at?: string;
+        encoder_quantization?: string;
       };
       const arch = meta?.arch ?? "v2";
       const trainedAt = meta?.trained_at ?? "unknown";
-      cachedBuiltinVersion = `builtin:${arch}:${trainedAt}`;
+      const encQuant = meta?.encoder_quantization ?? "default";
+      cachedBuiltinVersion = `builtin:${arch}:${trainedAt}:${encQuant}`;
       return cachedBuiltinVersion;
     }
   } catch {

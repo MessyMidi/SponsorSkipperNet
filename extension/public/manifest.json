@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "SponsorSkipperNet",
   "short_name": "SponsorSkipperNet",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "纯本地 AI 听声音自动跳过视频中的中文口播赞助、片头、片尾与推广片段。",
   "homepage_url": "https://github.com/std-microblock/SponsorSkipperNet",
   "icons": {

@@ -108,7 +108,7 @@ jobs:
             Local, audio-only sponsor segment detection for Chromium browsers and CLI.
 
             ### Highlights
-            - **Model `v1` (`30.4 MiB`)**: Distilled 14-layer audio encoder (`24.6 MiB` Q4) + `SponsorSkipperNet v1` head (`5.7 MiB` Q4). Complete extension archive is **~34 MiB**.
+            - **Model `v1` (`50.2 MiB`)**: Distilled 14-layer audio encoder (`44.5 MiB` Q8 `b128` `MatMulNBits`, `0.9999` cosine fidelity vs FP32 & 21% faster WASM than Q4) + `SponsorSkipperNet v1` head (`5.7 MiB` Q4). Complete extension archive is **~53 MiB**.
             - **Benchmarks (1,249 unseen-creator videos)**: Sponsor PR-AUC **0.9121**, Segment F1 @ IoU ≥ 0.5 (`th=0.85`) **0.8685** (Precision **96.0%**, Recall **79.3%**, Ad-Free FPR **1.53%**, End MAE **0.98s**; strict `th=0.90` reaches **0.51%** FPR).
             - **100% Local**: Runs on-device via ONNX Runtime WebGPU / WASM with zero cloud calls.
             - See [`MODEL_CARD.md`](./MODEL_CARD.md) for full benchmarks and architecture details.

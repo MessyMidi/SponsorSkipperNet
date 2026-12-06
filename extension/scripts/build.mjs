@@ -11,7 +11,7 @@ const ortDistDir = path.join(rootDir, "node_modules/onnxruntime-web/dist");
 
 const watch = process.argv.includes("--watch");
 const devMode = watch || process.argv.includes("--dev");
-const MAX_PROD_BUNDLE_BYTES = 60 * 1024 * 1024;
+const MAX_PROD_BUNDLE_BYTES = 85 * 1024 * 1024;
 
 function copyFileIfChanged(src, dest) {
   const srcStat = fs.statSync(src);
