@@ -49,6 +49,7 @@ import {
   stabilizeStreamingSegments,
   subtractCoveredRanges,
 } from "../core/scan-window";
+import { UrlChangeDebouncer, type UrlNavTrigger } from "../core/url-change-debouncer";
 import {
   base64ToUint8Array,
   float32ArrayToBase64,
@@ -105,6 +106,10 @@ const SIMPLE_FULL_GET_MAX_BYTES = 16 * 1024 * 1024;
 const SIDX_PROBE_BYTES = 65536;
 const MAX_SIDX_BATCHES = 240;
 const MAX_SIDX_HEADER_BYTES = 2 * 1024 * 1024;
+const URL_CHANGE_DEBOUNCE_MS = 450;
+const MAX_SLICE_RETRY_ATTEMPTS = 2;
+const TIER1_GAP_RETRY_COOLDOWN_MS = 15_000;
+const MAX_TIER1_GAP_RETRIES = 2;
 
 interface FetchedMediaBytes {
   ok: boolean;
@@ -671,6 +676,7 @@ function bootstrap(): void {
   let staleSpaFilterUntilMs = 0;
   let staleSpaVideoSrc = "";
   let staleSpaDuration = 0;
+  let staleSpaCurrentTime = 0;
   let pendingSpaPrevTracks = new Set<string>();
   let pendingSpaPrevMseIds = new Set<number>();
   let currentSegments: SponsorSegment[] = [];
@@ -691,6 +697,8 @@ function bootstrap(): void {
   let mseSourceCreatedSeq = 0;
   let staleSpaMseSourceSeq = 0;
   let wasAdBreakActive = false;
+  let lastTier1AttemptAt = 0;
+  let tier1GapRetries = 0;
 
   let filledMask: Uint8Array | null = null;
   let liveSession: LiveAudioCaptureSession | null = null;
@@ -878,6 +886,8 @@ function bootstrap(): void {
     currentMode = "idle";
     mseEncodedFragStarts = new Set<number>();
     activeMseTrackId = null;
+    lastTier1AttemptAt = 0;
+    tier1GapRetries = 0;
     backoff.reset();
   }
 
@@ -894,6 +904,15 @@ function bootstrap(): void {
 
   function getCurrentPlayhead(): number {
     if (currentMediaEl && Number.isFinite(currentMediaEl.currentTime) && currentMediaEl.currentTime >= 0) {
+      if (staleSpaCurrentTime > 5) {
+        if (
+          currentMediaEl.readyState < 2 &&
+          Math.abs(currentMediaEl.currentTime - staleSpaCurrentTime) < 1.5
+        ) {
+          return 0;
+        }
+        staleSpaCurrentTime = 0;
+      }
       return currentMediaEl.currentTime;
     }
     return latestPlaybackTime;
@@ -1288,9 +1307,28 @@ function bootstrap(): void {
     let consecutiveSliceFailures = 0;
     let batchesProcessed = 0;
     let batchesSincePredict = 0;
+    const batchAttempts = new Map<number, number>();
+    const deferredRetries = new Set<number>();
 
-    while (remaining.size > 0) {
+    while (remaining.size > 0 || deferredRetries.size > 0) {
       if (isStale(params.gen, params.signal)) return false;
+
+      if (remaining.size === 0 && deferredRetries.size > 0) {
+        await sleepAbortable(800, params.signal);
+        if (isStale(params.gen, params.signal)) return false;
+        for (const retryIdx of deferredRetries) {
+          const b = batches[retryIdx];
+          const cStart = b.coreStartSec ?? b.estimatedStartSec ?? 0;
+          const cEnd = b.coreEndSec ?? b.estimatedEndSec ?? cStart + BATCH_DURATION_SEC;
+          if (cEnd > cStart + 3) {
+            const missing = subtractCoveredRanges({ start: cStart, end: cEnd }, scannedRanges, 3.0);
+            if (missing.length === 0) continue;
+          }
+          remaining.add(retryIdx);
+        }
+        deferredRetries.clear();
+        if (remaining.size === 0) break;
+      }
 
       const playhead = getCurrentPlayhead();
       const batchIdx = pickNextBatchIndex(remaining, batches, playhead);
@@ -1319,6 +1357,11 @@ function bootstrap(): void {
 
       if (!resp.ok || !resp.bytes) {
         consecutiveSliceFailures += 1;
+        const attempts = (batchAttempts.get(batchIdx) ?? 0) + 1;
+        batchAttempts.set(batchIdx, attempts);
+        if (attempts < MAX_SLICE_RETRY_ATTEMPTS) {
+          deferredRetries.add(batchIdx);
+        }
         if (consecutiveSliceFailures >= 3) {
           break;
         }
@@ -1359,7 +1402,7 @@ function bootstrap(): void {
         }
       }
 
-      const isFinalPass = remaining.size === 0;
+      const isFinalPass = remaining.size === 0 && deferredRetries.size === 0;
       const coreEnd = keepEndSec ?? sl.coreEndSec ?? keepStartSec + BATCH_DURATION_SEC;
       const nearPlayback = playhead >= keepStartSec - 15 && playhead <= coreEnd + 90;
       const shouldPredictNow =
@@ -1427,9 +1470,28 @@ function bootstrap(): void {
     let consecutiveSliceFailures = 0;
     let batchesProcessed = 0;
     let batchesSincePredict = 0;
+    const batchAttempts = new Map<number, number>();
+    const deferredRetries = new Set<number>();
 
-    while (remaining.size > 0) {
+    while (remaining.size > 0 || deferredRetries.size > 0) {
       if (isStale(params.gen, params.signal)) return false;
+
+      if (remaining.size === 0 && deferredRetries.size > 0) {
+        await sleepAbortable(800, params.signal);
+        if (isStale(params.gen, params.signal)) return false;
+        for (const retryIdx of deferredRetries) {
+          const b = batches[retryIdx];
+          const cStart = b.coreStartSec ?? b.estimatedStartSec ?? 0;
+          const cEnd = b.coreEndSec ?? b.estimatedEndSec ?? cStart + BATCH_DURATION_SEC;
+          if (cEnd > cStart + 3) {
+            const missing = subtractCoveredRanges({ start: cStart, end: cEnd }, scannedRanges, 3.0);
+            if (missing.length === 0) continue;
+          }
+          remaining.add(retryIdx);
+        }
+        deferredRetries.clear();
+        if (remaining.size === 0) break;
+      }
 
       const playhead = getCurrentPlayhead();
       const batchIdx = pickNextBatchIndex(remaining, batches, playhead);
@@ -1458,6 +1520,11 @@ function bootstrap(): void {
 
       if (!resp.ok || !resp.bytes) {
         consecutiveSliceFailures += 1;
+        const attempts = (batchAttempts.get(batchIdx) ?? 0) + 1;
+        batchAttempts.set(batchIdx, attempts);
+        if (attempts < MAX_SLICE_RETRY_ATTEMPTS) {
+          deferredRetries.add(batchIdx);
+        }
         if (consecutiveSliceFailures >= 3) {
           break;
         }
@@ -1482,7 +1549,7 @@ function bootstrap(): void {
       const isLastChronological = batchIdx === batches.length - 1;
       const keepEndSec = isLastChronological ? null : (sl.coreEndSec ?? null);
 
-      const isFinalPass = remaining.size === 0;
+      const isFinalPass = remaining.size === 0 && deferredRetries.size === 0;
       const coreEnd = keepEndSec ?? sl.coreEndSec ?? keepStartSec + BATCH_DURATION_SEC;
       const nearPlayback = playhead >= keepStartSec - 15 && playhead <= coreEnd + 90;
       const shouldPredictNow =
@@ -1568,6 +1635,7 @@ function bootstrap(): void {
     }
 
     isPrefetchRunning = true;
+    lastTier1AttemptAt = Date.now();
     let deferredMuxedCandidate: {
       signature: string | null;
       activeMirrorUrl: string;
@@ -2679,7 +2747,16 @@ function bootstrap(): void {
       currentMediaKey = mediaKey;
       currentPageBase = pageBase;
       currentMediaDuration = dur;
-      latestPlaybackTime = Number.isFinite(mediaEl.currentTime) ? mediaEl.currentTime : 0;
+      const rawPlayhead = Number.isFinite(mediaEl.currentTime) ? mediaEl.currentTime : 0;
+      const isStaleSpaPlayhead =
+        afterSpaNavigation &&
+        staleSpaCurrentTime > 5 &&
+        mediaEl.readyState < 2 &&
+        Math.abs(rawPlayhead - staleSpaCurrentTime) < 1.5;
+      latestPlaybackTime = isStaleSpaPlayhead ? 0 : rawPlayhead;
+      if (!isStaleSpaPlayhead) {
+        staleSpaCurrentTime = 0;
+      }
       currentMedia = {
         mediaKey,
         pageUrl: window.location.href,
@@ -2837,6 +2914,29 @@ function bootstrap(): void {
     }
   }
 
+  interface PreNavSnapshot {
+    tracks: Set<string>;
+    mseIds: Set<number>;
+    mseSeq: number;
+    currentTime: number;
+  }
+
+  const urlChangeDebouncer = new UrlChangeDebouncer<PreNavSnapshot>({
+    delayMs: URL_CHANGE_DEBOUNCE_MS,
+    captureSnapshot: () => ({
+      tracks: new Set(sniffer.getObservedTrackSignatures()),
+      mseIds: new Set(sniffer.getObservedMseTrackIds()),
+      mseSeq: mseSourceCreatedSeq,
+      currentTime:
+        currentMediaEl && Number.isFinite(currentMediaEl.currentTime)
+          ? currentMediaEl.currentTime
+          : latestPlaybackTime,
+    }),
+    onSettled: (burst) => {
+      checkMediaPresence(burst.method, burst.snapshot);
+    },
+  });
+
   // Listen for MAIN-world generic media hook messages
   window.addEventListener("message", (event: MessageEvent) => {
     if (event.source !== window || !event.data || typeof event.data !== "object") return;
@@ -2844,16 +2944,10 @@ function bootstrap(): void {
     if (data.channel !== MEDIA_HOOK_CHANNEL) return;
 
     if (data.kind === "URL_CHANGED") {
-      const method = data.method === "replaceState" ? "replaceState" : "pushState";
-      // Snapshot pre-navigation tracks immediately before the 150ms settle delay so any
-      // SourceBuffer created by the incoming SPA video during those 150ms is never misclassified
-      // as belonging to the departing video.
-      const preNavSnapshot = {
-        tracks: new Set(sniffer.getObservedTrackSignatures()),
-        mseIds: new Set(sniffer.getObservedMseTrackIds()),
-        mseSeq: mseSourceCreatedSeq,
-      };
-      window.setTimeout(() => checkMediaPresence(method, preNavSnapshot), 150);
+      const method: UrlNavTrigger = data.method === "replaceState" ? "replaceState" : "pushState";
+      // Debounce rapid URL transition bursts (e.g. pushState followed by replaceState query
+      // cleanup) while preserving the pre-burst track/MSE snapshot from the first event.
+      urlChangeDebouncer.schedule(method);
       return;
     }
 
@@ -2887,9 +2981,13 @@ function bootstrap(): void {
       notifyStreamArrival();
 
       // If we previously fell back to MSE/Live/Idle because no audio URL had arrived yet,
-      // automatically upgrade to Tier 1 full-media prefetch as soon as a new stream arrives!
+      // or an earlier Tier 1 pass exited with unscanned gaps, schedule a Tier 1 upgrade/gap-fill.
+      const canRetryGaps =
+        tier1GapRetries < MAX_TIER1_GAP_RETRIES &&
+        lastTier1AttemptAt > 0 &&
+        Date.now() - lastTier1AttemptAt >= TIER1_GAP_RETRY_COOLDOWN_MS;
       if (
-        (rec.isNewGroup || rec.isNewMirror) &&
+        (rec.isNewGroup || rec.isNewMirror || canRetryGaps) &&
         currentMedia &&
         activeAbortController &&
         !isPrefetchRunning &&
@@ -2897,6 +2995,9 @@ function bootstrap(): void {
         currentSettings.autoAnalyzeOnOpen &&
         !isFullMediaCovered(scannedRanges, getEffectiveDuration())
       ) {
+        if (!rec.isNewGroup && !rec.isNewMirror && canRetryGaps) {
+          tier1GapRetries += 1;
+        }
         scheduleTier1Upgrade(generation, activeAbortController.signal);
       }
     } else if (
@@ -3003,21 +3104,36 @@ function bootstrap(): void {
   );
 
   // Generic SPA navigation + media element discovery loop
-  const checkMediaPresence = (
-    navTrigger?: "pushState" | "replaceState",
-    preNavSnapshot?: { tracks: Set<string>; mseIds: Set<number>; mseSeq: number }
-  ): void => {
+  function checkMediaPresence(
+    navTrigger?: UrlNavTrigger,
+    preNavSnapshot?: PreNavSnapshot
+  ): void {
     if (!settingsLoaded || !isEnabledForCurrentPage(currentSettings)) {
       return;
     }
+
+    // While a URL-change debounce burst is settling, let the debounced callback handle the
+    // settled URL so the 1s poll timer never preempts a pushState/replaceState sequence.
+    if (!navTrigger && urlChangeDebouncer.hasPending()) {
+      return;
+    }
+
     const nextPageBase = buildCanonicalPageBase(window.location.href);
     const nextPathname = window.location.pathname;
     const rawPageChanged = nextPageBase !== currentPageBase;
+
+    // Route poll-discovered URL changes through the same debouncer so a poll tick never
+    // races ahead of an imminent `URL_CHANGED (replaceState)` message and resets active scans.
+    if (!navTrigger && rawPageChanged && currentMediaKey) {
+      urlChangeDebouncer.schedule("poll");
+      return;
+    }
+
     const primary = findPrimaryMediaElement(document);
 
-    // If the site called `history.replaceState` on the SAME pathname (e.g. stripping `?p=1` or
-    // normalizing query parameters) while the exact same `<video>` element and `currentSrc`
-    // remain active, treat it as URL canonicalization — NEVER cancel or wipe the active scan!
+    // If the site called `history.replaceState` on the SAME pathname (e.g. stripping query/tracking
+    // parameters) while the exact same `<video>` element remains active with no new MediaSource or
+    // duration jump, treat it as URL canonicalization — NEVER cancel or wipe the active scan!
     let pageChanged = rawPageChanged;
     if (
       rawPageChanged &&
@@ -3028,7 +3144,18 @@ function bootstrap(): void {
       currentMediaKey
     ) {
       const curSrc = primary.currentSrc || primary.src || "";
-      if (curSrc && curSrc === (currentMedia?.sourceUrl ?? "")) {
+      const durNow = Number.isFinite(primary.duration) && primary.duration > 0 ? primary.duration : 0;
+      const directSrcChangedDuringReplace =
+        Boolean(curSrc && !curSrc.startsWith("blob:") && !curSrc.startsWith("data:")) &&
+        curSrc !== (currentMedia?.sourceUrl ?? "");
+      const majorDurChangedDuringReplace =
+        durNow > 5 && currentMediaDuration > 5 && Math.abs(durNow - currentMediaDuration) > 3.5;
+      const noNewMseDuringReplace =
+        mseSourceCreatedSeq === (preNavSnapshot?.mseSeq ?? mseSourceCreatedSeq);
+      if (
+        (curSrc && curSrc === (currentMedia?.sourceUrl ?? "")) ||
+        (!directSrcChangedDuringReplace && !majorDurChangedDuringReplace && noNewMseDuringReplace)
+      ) {
         currentPageBase = nextPageBase;
         pageChanged = false;
       }
@@ -3048,6 +3175,11 @@ function bootstrap(): void {
       staleSpaMseSourceSeq = preNavSnapshot ? preNavSnapshot.mseSeq : mseSourceCreatedSeq;
       staleSpaVideoSrc = currentMediaEl ? currentMediaEl.currentSrc || currentMediaEl.src || "" : "";
       staleSpaDuration = currentMediaDuration;
+      staleSpaCurrentTime =
+        preNavSnapshot?.currentTime ??
+        (currentMediaEl && Number.isFinite(currentMediaEl.currentTime)
+          ? currentMediaEl.currentTime
+          : latestPlaybackTime);
     }
 
     if (!primary) {
@@ -3139,10 +3271,10 @@ function bootstrap(): void {
       sniffer.reset();
       void analyzeCurrentMedia({ forceRefresh: false });
     }
-  };
+  }
 
-  window.addEventListener("popstate", () => window.setTimeout(() => checkMediaPresence("pushState"), 200));
-  window.addEventListener("hashchange", () => window.setTimeout(() => checkMediaPresence("pushState"), 200));
+  window.addEventListener("popstate", () => urlChangeDebouncer.schedule("pushState"));
+  window.addEventListener("hashchange", () => urlChangeDebouncer.schedule("pushState"));
 
   const start = (): void => {
     void loadSettings()
@@ -3163,6 +3295,7 @@ function bootstrap(): void {
   };
 
   window.addEventListener("beforeunload", () => {
+    urlChangeDebouncer.cancel();
     if (mediaPollTimer !== null) {
       window.clearInterval(mediaPollTimer);
     }
