@@ -1,0 +1,3072 @@
+/**
+ * SponsorSkipperNet — Generic HTML5 Content Orchestrator
+ *
+ * Works on any webpage containing standard `<video>` or `<audio>` elements:
+ *   1. Discovers the active primary media element (handling SPA navigation & ShadowDOM).
+ *   2. Restores local predictions cached by generic media fingerprint + model head version.
+ *   3. Acquires audio via a 3-tier platform-neutral cascade with automatic upgrade:
+ *        - Tier 1: Direct `<video src>`/`<audio src>` or passively observed network audio URL +
+ *                  ISO BMFF `hdlr` ("soun") verification + Speculative Prefetcher
+ *                  (Strategy A ISO BMFF `sidx` with ±1 overlap & playback-priority scheduling
+ *                  or byte-range download, Strategy B sequential segment URL templates),
+ *                  fetching from page context first (preserving standard Referer/Origin)
+ *                  with multi-mirror failover and background fallback.
+ *        - Tier 2: Passive MSE `SourceBuffer.appendBuffer` fMP4 audio capture (with streaming
+ *                  box reassembly).
+ *        - Tier 3: Non-destructive live `AudioContext.createMediaElementSource` PCM tap fallback
+ *                  (activated only while playing so paused media is never muted).
+ *   4. Feeds audio batches into the MV3 Offscreen WebGPU/WASM ONNX engine, stabilizes streaming
+ *      segment predictions, renders native progress-bar overlays, and drives `SkipController`.
+ */
+
+import { formatTimeMMSS } from "../core/format";
+import { LiveAudioCaptureSession, type LivePcmWindow } from "../core/live-audio-capture";
+import {
+  applyRangeToMediaUrl,
+  assembleMseAudioWindow,
+  buildCanonicalPageBase,
+  buildGenericMediaKey,
+  type CapturedMseFragment,
+  GenericMediaSniffer,
+  type RankedAudioCandidate,
+  usesQueryRangeProtocol,
+} from "../core/media-sniffer";
+import {
+  type ByteRangeSlice,
+  detectSequentialUrlPattern,
+  guessNextSegmentUrls,
+  parseContentRangeHeader,
+  parseSidxBox,
+  planByteRangeExtrapolation,
+  planSidxPrefetchBatches,
+  SpeculativeBackoffController,
+} from "../core/prefetch-guesser";
+import { findPrimaryMediaElement } from "../core/progress-bar-finder";
+import {
+  getTotalScannedSeconds,
+  mergeDiscoveredSegments,
+  mergeTimeRanges,
+  stabilizeStreamingSegments,
+  subtractCoveredRanges,
+} from "../core/scan-window";
+import {
+  base64ToUint8Array,
+  float32ArrayToBase64,
+  inspectIsoBmffTracks,
+  readFirstMoofTimestampSec,
+  sliceFmp4ForDecoding,
+  uint8ArrayToBase64,
+} from "../core/wav";
+import {
+  assembleWebmClusters,
+  extractWebmClusters,
+  inspectWebmTracks,
+  looksLikeWebmHeader,
+  type ParsedWebmCues,
+  parseWebmCues,
+  planWebmCuesPrefetchBatches,
+  sliceWebmForDecoding,
+} from "../core/webm";
+import { MEDIA_HOOK_CHANNEL } from "../injected/media-hook";
+import { DEFAULT_SETTINGS } from "../shared/categories";
+import type {
+  EncodeAudioBatchResponse,
+  GetCachedSegmentsResponse,
+  GetModelInfoResponse,
+  PredictSponsorHeadResponse,
+  PrefetchMediaResponse,
+  SaveLocalScanResultResponse,
+  TriggerContentActionRequest,
+} from "../shared/messages";
+import { isSiteEnabled } from "../shared/site-access";
+import { loadSettings } from "../shared/storage";
+import type {
+  ActiveInferenceBackend,
+  AnalysisPhase,
+  AnalysisStatus,
+  AudioAcquisitionMode,
+  ExtensionSettings,
+  MediaIdentity,
+  SponsorSegment,
+  TimeRange,
+} from "../shared/types";
+import { PlayerUI } from "./player-ui";
+import { SkipController } from "./skip-controller";
+
+const BATCH_DURATION_SEC = 60;
+const BATCH_OVERLAP_FRAGMENTS = 1;
+const MAX_ISLAND_BRIDGE_GAP_SEC = 2;
+const DIRECT_FETCH_MAX_BYTES = 24 * 1024 * 1024;
+const SIMPLE_FULL_GET_MAX_BYTES = 16 * 1024 * 1024;
+const SIDX_PROBE_BYTES = 65536;
+const MAX_SIDX_BATCHES = 240;
+const MAX_SIDX_HEADER_BYTES = 2 * 1024 * 1024;
+
+interface FetchedMediaBytes {
+  ok: boolean;
+  status: number;
+  bytes?: Uint8Array;
+  videoOnly?: boolean;
+  /** True when the request used `?range=start-end` query delivery (which returns HTTP 200 for a partial slice). */
+  usedQueryRange?: boolean;
+  contentType: string;
+  contentRange: string;
+  contentLength: number;
+  error?: string;
+}
+
+/**
+ * Detect whether the video player is currently playing a platform-injected ad break
+ * (e.g. YouTube pre-roll / mid-roll ads sharing the same `<video>` element).
+ */
+function isPlatformAdBreakActive(mediaEl: HTMLMediaElement | null): boolean {
+  if (!mediaEl || !mediaEl.isConnected) return false;
+  let cur: HTMLElement | null = mediaEl;
+  for (let depth = 0; depth < 7 && cur && cur !== document.body; depth++) {
+    const cls = cur.classList;
+    if (
+      cls.contains("ad-showing") ||
+      cls.contains("ad-interrupting") ||
+      cls.contains("vjs-ad-playing")
+    ) {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+class FatalInferenceError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FatalInferenceError";
+  }
+}
+
+function isFatalModelErrorMessage(msg: string): boolean {
+  return /Missing local audio encoder|Missing built-in SponsorSkipperNet|Failed to load CMVN|Invalid SponsorSkipperNet|WebGPU failed|WASM fallback failed|initializeWebAssembly|initWasm|ort-wasm/i.test(
+    msg
+  );
+}
+
+function sendRuntimeMessage<T>(payload: unknown): Promise<T | null> {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage(payload, (response: T) => {
+        if (chrome.runtime.lastError) {
+          resolve(null);
+          return;
+        }
+        resolve(response ?? null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isContainerVideoOnly(buf: ArrayBuffer): boolean {
+  const bytes = new Uint8Array(buf);
+  if (looksLikeWebmHeader(bytes)) {
+    const wInfo = inspectWebmTracks(buf);
+    return wInfo.hasTracks && !wInfo.hasAudio && wInfo.hasVideo;
+  }
+  const info = inspectIsoBmffTracks(buf);
+  return info.hasMoov && !info.hasAudio && info.hasVideo;
+}
+
+function hasContainerTrackHeader(buf: ArrayBuffer): boolean {
+  const bytes = new Uint8Array(buf);
+  if (looksLikeWebmHeader(bytes)) {
+    return inspectWebmTracks(buf).hasTracks;
+  }
+  return inspectIsoBmffTracks(buf).hasMoov;
+}
+
+async function readResponseBytesCapped(
+  resp: Response,
+  maxBytes: number,
+  abortIfVideoOnly = false
+): Promise<{ bytes: Uint8Array | null; videoOnly: boolean }> {
+  if (!resp.body) {
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength === 0 || buf.byteLength > maxBytes) {
+      return { bytes: null, videoOnly: false };
+    }
+    if (abortIfVideoOnly && isContainerVideoOnly(buf)) {
+      return { bytes: null, videoOnly: true };
+    }
+    return { bytes: new Uint8Array(buf), videoOnly: false };
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let inspectedHeader = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { bytes: null, videoOnly: false };
+      }
+      chunks.push(value);
+
+      // Early ISO BMFF / WebM video-only abort: inspect after first >= 16 KB so we never
+      // waste bandwidth downloading a video-only track on a full GET.
+      if (abortIfVideoOnly && !inspectedHeader && total >= 16384) {
+        const probeLen = Math.min(total, 65536);
+        const head = new Uint8Array(probeLen);
+        let p = 0;
+        for (const c of chunks) {
+          const take = Math.min(c.byteLength, probeLen - p);
+          head.set(c.subarray(0, take), p);
+          p += take;
+          if (p >= probeLen) break;
+        }
+        if (hasContainerTrackHeader(head.buffer)) {
+          inspectedHeader = true;
+          if (isContainerVideoOnly(head.buffer)) {
+            await reader.cancel().catch(() => undefined);
+            return { bytes: null, videoOnly: true };
+          }
+        }
+      }
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => undefined);
+    throw err;
+  }
+  if (total === 0) return { bytes: null, videoOnly: false };
+  if (chunks.length === 1) return { bytes: chunks[0], videoOnly: false };
+  const merged = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    merged.set(c, pos);
+    pos += c.byteLength;
+  }
+  return { bytes: merged, videoOnly: false };
+}
+
+function createTimeoutSignal(
+  parentSignal: AbortSignal,
+  timeoutMs: number
+): { signal: AbortSignal; cleanup: () => void; didTimeout: () => boolean } {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => ctrl.abort(parentSignal.reason);
+  if (parentSignal.aborted) {
+    ctrl.abort(parentSignal.reason);
+  } else {
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    ctrl.abort(new DOMException("Fetch timeout", "TimeoutError"));
+  }, timeoutMs);
+  return {
+    signal: ctrl.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      window.clearTimeout(timer);
+      parentSignal.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+/**
+ * Fetch media bytes directly from the page context first so standard browser
+ * Referer/Origin semantics match the player's own media requests.
+ *
+ * Protected by a per-request timeout so stalled CDN mirrors fail over cleanly.
+ * If a `Range` request triggers a CORS preflight failure on an edge CDN node,
+ * optionally retries as a CORS-safelisted simple `GET` (no `Range` header,
+ * zero `OPTIONS` preflight, streaming cap + early video-only abort) before
+ * falling back to the background service worker.
+ */
+async function fetchMediaBytes(
+  url: string,
+  options: {
+    rangeHeader?: string;
+    preferQueryRange?: boolean;
+    maxBytes?: number;
+    allowSimpleGetFallback?: boolean;
+    abortIfVideoOnly?: boolean;
+    timeoutMs?: number;
+    signal: AbortSignal;
+  }
+): Promise<FetchedMediaBytes> {
+  const maxBytes = options.maxBytes ?? DIRECT_FETCH_MAX_BYTES;
+  const preferQueryRange = Boolean(options.preferQueryRange || usesQueryRangeProtocol(url));
+
+  const tryDirectFetch = async (
+    rangeHeader?: string
+  ): Promise<{ result?: FetchedMediaBytes; networkError: boolean; timedOut: boolean }> => {
+    const reqSpec = applyRangeToMediaUrl(url, rangeHeader, preferQueryRange);
+    const usedQueryRange = Boolean(rangeHeader && !reqSpec.rangeHeader);
+    const reqTimeoutMs = options.timeoutMs ?? (rangeHeader ? 12_000 : 25_000);
+    const guard = createTimeoutSignal(options.signal, reqTimeoutMs);
+    const fetchInit: RequestInit = {
+      method: "GET",
+      credentials: "omit",
+      signal: guard.signal,
+    };
+    if (reqSpec.rangeHeader) {
+      fetchInit.headers = { Range: reqSpec.rangeHeader };
+    }
+
+    try {
+      const resp = await window.fetch(reqSpec.url, fetchInit);
+      const contentType = resp.headers.get("content-type") ?? "";
+      const contentRange = resp.headers.get("content-range") ?? "";
+      const contentLengthRaw = resp.headers.get("content-length") ?? "";
+      const contentLength = contentLengthRaw ? Number.parseInt(contentLengthRaw, 10) : 0;
+
+      if (!resp.ok) {
+        return {
+          networkError: false,
+          timedOut: false,
+          result: {
+            ok: false,
+            status: resp.status,
+            usedQueryRange,
+            contentType,
+            contentRange,
+            contentLength,
+            error: `HTTP ${resp.status}`,
+          },
+        };
+      }
+
+      if (contentLength > maxBytes) {
+        return {
+          networkError: false,
+          timedOut: false,
+          result: {
+            ok: false,
+            status: resp.status,
+            usedQueryRange,
+            contentType,
+            contentRange,
+            contentLength,
+            error: `Response exceeds cap (${contentLength} > ${maxBytes})`,
+          },
+        };
+      }
+
+      const readRes = await readResponseBytesCapped(
+        resp,
+        maxBytes,
+        Boolean(options.abortIfVideoOnly || !rangeHeader)
+      );
+      if (readRes.videoOnly) {
+        return {
+          networkError: false,
+          timedOut: false,
+          result: {
+            ok: false,
+            status: resp.status,
+            videoOnly: true,
+            usedQueryRange,
+            contentType,
+            contentRange,
+            contentLength: 0,
+            error: "Video-only track",
+          },
+        };
+      }
+      if (!readRes.bytes || readRes.bytes.byteLength === 0) {
+        return {
+          networkError: false,
+          timedOut: false,
+          result: {
+            ok: false,
+            status: resp.status,
+            usedQueryRange,
+            contentType,
+            contentRange,
+            contentLength: 0,
+            error: "Empty or oversized response",
+          },
+        };
+      }
+
+      return {
+        networkError: false,
+        timedOut: false,
+        result: {
+          ok: true,
+          status: resp.status,
+          bytes: readRes.bytes,
+          usedQueryRange,
+          contentType,
+          contentRange,
+          contentLength: readRes.bytes.byteLength,
+        },
+      };
+    } catch (err) {
+      if (options.signal.aborted) {
+        throw err;
+      }
+      if (guard.didTimeout()) {
+        return {
+          networkError: false,
+          timedOut: true,
+          result: {
+            ok: false,
+            status: 408,
+            usedQueryRange,
+            contentType: "",
+            contentRange: "",
+            contentLength: 0,
+            error: "Request timed out",
+          },
+        };
+      }
+      return { networkError: true, timedOut: false };
+    } finally {
+      guard.cleanup();
+    }
+  };
+
+  const firstAttempt = await tryDirectFetch(options.rangeHeader);
+  if (!firstAttempt.networkError && firstAttempt.result) {
+    return firstAttempt.result;
+  }
+
+  // If Range header triggered a CORS preflight failure on an edge CDN node,
+  // retry immediately as a CORS-safelisted simple GET (no custom headers -> zero OPTIONS preflight).
+  if (options.rangeHeader && options.allowSimpleGetFallback) {
+    const simpleAttempt = await tryDirectFetch(undefined);
+    if (!simpleAttempt.networkError && simpleAttempt.result) {
+      return simpleAttempt.result;
+    }
+  }
+
+  // Fallback to background fetch when content-script CORS blocks a direct cross-origin media URL
+  const bgSpec = applyRangeToMediaUrl(url, options.rangeHeader, preferQueryRange);
+  const bgUsedQueryRange = Boolean(options.rangeHeader && !bgSpec.rangeHeader);
+  const bgResp = await sendRuntimeMessage<PrefetchMediaResponse>({
+    type: "PREFETCH_MEDIA",
+    url: bgSpec.url,
+    rangeHeader: bgSpec.rangeHeader,
+    maxBytes,
+  });
+  if (bgResp?.ok && bgResp.dataBase64) {
+    const bytes = base64ToUint8Array(bgResp.dataBase64);
+    return {
+      ok: true,
+      status: bgResp.status,
+      bytes,
+      usedQueryRange: bgUsedQueryRange,
+      contentType: bgResp.contentType ?? "",
+      contentRange: bgResp.contentRange ?? "",
+      contentLength: bytes.byteLength,
+    };
+  }
+  return {
+    ok: false,
+    status: bgResp?.status ?? 0,
+    usedQueryRange: bgUsedQueryRange,
+    contentType: bgResp?.contentType ?? "",
+    contentRange: bgResp?.contentRange ?? "",
+    contentLength: bgResp?.contentLength ?? 0,
+    error: bgResp?.error ?? "Network fetch failed",
+  };
+}
+
+function pickNextBatchIndex<T extends { coreStartSec?: number; coreEndSec?: number; estimatedStartSec?: number; estimatedEndSec?: number }>(
+  remaining: Set<number>,
+  batches: T[],
+  currentTime: number
+): number | null {
+  if (remaining.size === 0) return null;
+  const t = Number.isFinite(currentTime) && currentTime >= 0 ? currentTime : 0;
+
+  // 1. Prioritize the batch containing the active playhead
+  for (const idx of remaining) {
+    const b = batches[idx];
+    const start = b.coreStartSec ?? b.estimatedStartSec ?? 0;
+    const end = b.coreEndSec ?? b.estimatedEndSec ?? start + BATCH_DURATION_SEC;
+    if (t >= start && t < end) {
+      return idx;
+    }
+  }
+
+  // 2. Scan continuously forward ahead of playback to EOF
+  let bestForwardIdx: number | null = null;
+  let bestForwardStart = Infinity;
+  for (const idx of remaining) {
+    const b = batches[idx];
+    const start = b.coreStartSec ?? b.estimatedStartSec ?? 0;
+    if (start >= t && start < bestForwardStart) {
+      bestForwardStart = start;
+      bestForwardIdx = idx;
+    }
+  }
+  if (bestForwardIdx !== null) return bestForwardIdx;
+
+  // 3. Wrap around and scan remaining earlier batches from 0 up to playhead
+  let bestWrapIdx: number | null = null;
+  let bestWrapStart = Infinity;
+  for (const idx of remaining) {
+    const b = batches[idx];
+    const start = b.coreStartSec ?? b.estimatedStartSec ?? 0;
+    if (start < bestWrapStart) {
+      bestWrapStart = start;
+      bestWrapIdx = idx;
+    }
+  }
+  return bestWrapIdx;
+}
+
+function findContiguousIslandAround(
+  mask: Uint8Array,
+  seedStart: number,
+  seedEnd: number
+): { start: number; end: number } {
+  let start = Math.max(0, Math.min(seedStart, mask.length));
+  let end = Math.max(start, Math.min(seedEnd, mask.length));
+
+  while (start > 0) {
+    if (mask[start - 1] === 1) {
+      start--;
+      continue;
+    }
+    let bridged = false;
+    for (let gap = 1; gap <= MAX_ISLAND_BRIDGE_GAP_SEC; gap++) {
+      const probe = start - 1 - gap;
+      if (probe >= 0 && mask[probe] === 1) {
+        start = probe;
+        bridged = true;
+        break;
+      }
+    }
+    if (!bridged) break;
+  }
+
+  while (end < mask.length) {
+    if (mask[end] === 1) {
+      end++;
+      continue;
+    }
+    let bridged = false;
+    for (let gap = 1; gap <= MAX_ISLAND_BRIDGE_GAP_SEC; gap++) {
+      const probe = end + gap;
+      if (probe < mask.length && mask[probe] === 1) {
+        end = probe + 1;
+        bridged = true;
+        break;
+      }
+    }
+    if (!bridged) break;
+  }
+
+  return { start, end };
+}
+
+function findAllContiguousIslands(mask: Uint8Array): Array<{ start: number; end: number }> {
+  const islands: Array<{ start: number; end: number }> = [];
+  let i = 0;
+  while (i < mask.length) {
+    if (mask[i] !== 1) {
+      i++;
+      continue;
+    }
+    const island = findContiguousIslandAround(mask, i, i + 1);
+    islands.push(island);
+    i = island.end;
+  }
+  return islands;
+}
+
+function isFullMediaCovered(scannedRanges: TimeRange[], duration: number): boolean {
+  if (!Number.isFinite(duration) || duration <= 0) return false;
+  if (duration <= 3) return getTotalScannedSeconds(scannedRanges) >= duration * 0.8;
+  const missing = subtractCoveredRanges({ start: 0, end: duration }, scannedRanges, 3.0);
+  if (missing.length === 0) return true;
+  return getTotalScannedSeconds(scannedRanges) / duration >= 0.98;
+}
+
+function getCleanPageTitle(): string {
+  return (document.title || window.location.hostname || "HTML5 Media").trim();
+}
+
+function formatBackendLabel(backend: ActiveInferenceBackend): string {
+  if (backend === "webgpu") return "WebGPU";
+  if (backend === "wasm") return "WASM";
+  return "";
+}
+
+function bootstrap(): void {
+  if (window.top !== window.self) {
+    return;
+  }
+  const winFlag = window as unknown as { __ssnContentBootstrapped?: boolean };
+  if (winFlag.__ssnContentBootstrapped) {
+    return;
+  }
+  winFlag.__ssnContentBootstrapped = true;
+
+  const pageHostname = window.location.hostname;
+  const isEnabledForCurrentPage = (settings: ExtensionSettings): boolean =>
+    settings.enabled && isSiteEnabled(pageHostname, settings.enabledSites);
+  const toEffectiveSettings = (settings: ExtensionSettings): ExtensionSettings =>
+    isEnabledForCurrentPage(settings) ? settings : { ...settings, enabled: false };
+  const getDisabledReason = (settings: ExtensionSettings): string =>
+    !isSiteEnabled(pageHostname, settings.enabledSites)
+      ? `Disabled on ${pageHostname}`
+      : "SponsorSkipperNet is paused";
+
+  const sniffer = new GenericMediaSniffer();
+  const backoff = new SpeculativeBackoffController();
+  const ui = new PlayerUI();
+  const skipController = new SkipController(
+    ui,
+    toEffectiveSettings(DEFAULT_SETTINGS),
+    (seconds) => {
+      void sendRuntimeMessage({ type: "RECORD_SKIPPED_TIME", seconds });
+    }
+  );
+
+  let generation = 0;
+  let activeAbortController: AbortController | null = null;
+  let settingsLoaded = false;
+  let currentSettings: ExtensionSettings = DEFAULT_SETTINGS;
+  let currentMedia: MediaIdentity | null = null;
+  let currentMediaEl: HTMLMediaElement | null = null;
+  let currentMediaKey = "";
+  let currentPageBase = buildCanonicalPageBase(window.location.href);
+  let currentPathname = window.location.pathname;
+  let currentMediaDuration = 0;
+  let staleSpaTrackSignatures = new Set<string>();
+  let staleSpaFilterUntilMs = 0;
+  let staleSpaVideoSrc = "";
+  let staleSpaDuration = 0;
+  let pendingSpaPrevTracks = new Set<string>();
+  let pendingSpaPrevMseIds = new Set<number>();
+  let currentSegments: SponsorSegment[] = [];
+  let scannedRanges: TimeRange[] = [];
+  let currentPhase: AnalysisPhase = "idle";
+  let currentMode: AudioAcquisitionMode = "idle";
+  let activeBackend: ActiveInferenceBackend = "unknown";
+  let videoElapsedMs = 0;
+  let fromCache = false;
+  let hasRecordedFirstScan = false;
+
+  // Separate concurrency locks so MSE & Tier-1 upgrades never deadlock each other
+  let isPrefetchRunning = false;
+  let isMseFlushRunning = false;
+  let mseFlushPending = false;
+  let fatalErrorEncountered = false;
+  let latestPlaybackTime = 0;
+  let mseSourceCreatedSeq = 0;
+  let staleSpaMseSourceSeq = 0;
+  let wasAdBreakActive = false;
+
+  let filledMask: Uint8Array | null = null;
+  let liveSession: LiveAudioCaptureSession | null = null;
+  let pendingPlayListenerEl: HTMLMediaElement | null = null;
+  let pendingPlayListenerFn: (() => void) | null = null;
+  let mseFlushTimer: number | null = null;
+  let upgradePrefetchTimer: number | null = null;
+  let mseEncodedFragStarts = new Set<number>();
+  let mediaPollTimer: number | null = null;
+
+  // Waiters notified immediately when the first network audio URL or MSE chunk arrives
+  const streamArrivalWaiters = new Set<() => void>();
+
+  function notifyStreamArrival(): void {
+    for (const wake of Array.from(streamArrivalWaiters)) {
+      wake();
+    }
+    streamArrivalWaiters.clear();
+  }
+
+  function waitForStreamSignal(timeoutMs: number, signal: AbortSignal): Promise<void> {
+    if (timeoutMs <= 0 || signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        window.clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        streamArrivalWaiters.delete(done);
+        resolve();
+      };
+      const timer = window.setTimeout(done, timeoutMs);
+      signal.addEventListener("abort", done, { once: true });
+      streamArrivalWaiters.add(done);
+    });
+  }
+
+  function waitForMediaMetadata(
+    mediaEl: HTMLMediaElement,
+    timeoutMs: number,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (
+      signal.aborted ||
+      (Number.isFinite(mediaEl.duration) && mediaEl.duration > 0) ||
+      mediaEl.readyState >= 1
+    ) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const done = () => {
+        window.clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        mediaEl.removeEventListener("loadedmetadata", done);
+        mediaEl.removeEventListener("durationchange", done);
+        resolve();
+      };
+      const timer = window.setTimeout(done, timeoutMs);
+      signal.addEventListener("abort", done, { once: true });
+      mediaEl.addEventListener("loadedmetadata", done, { once: true });
+      mediaEl.addEventListener("durationchange", done, { once: true });
+    });
+  }
+
+  function isStale(gen: number, signal: AbortSignal): boolean {
+    return gen !== generation || signal.aborted;
+  }
+
+  function ensureFilledMaskCapacity(requiredSec: number): void {
+    const needed = Math.max(1, Math.ceil(requiredSec));
+    if (!filledMask) {
+      filledMask = new Uint8Array(needed);
+      return;
+    }
+    if (needed <= filledMask.length) return;
+    const next = new Uint8Array(needed);
+    next.set(filledMask, 0);
+    filledMask = next;
+  }
+
+  function detachPendingPlayListener(): void {
+    if (pendingPlayListenerEl && pendingPlayListenerFn) {
+      pendingPlayListenerEl.removeEventListener("playing", pendingPlayListenerFn);
+    }
+    pendingPlayListenerEl = null;
+    pendingPlayListenerFn = null;
+  }
+
+  function stopLiveCapture(): void {
+    detachPendingPlayListener();
+    if (liveSession) {
+      liveSession.stop();
+      liveSession = null;
+    }
+  }
+
+  function clearMseFlushTimer(): void {
+    if (mseFlushTimer !== null) {
+      window.clearTimeout(mseFlushTimer);
+      mseFlushTimer = null;
+    }
+  }
+
+  function clearUpgradePrefetchTimer(): void {
+    if (upgradePrefetchTimer !== null) {
+      window.clearTimeout(upgradePrefetchTimer);
+      upgradePrefetchTimer = null;
+    }
+  }
+
+  function cancelActiveRun(): { gen: number; signal: AbortSignal } {
+    generation += 1;
+    activeAbortController?.abort();
+    activeAbortController = new AbortController();
+    stopLiveCapture();
+    clearMseFlushTimer();
+    clearUpgradePrefetchTimer();
+    skipController.setPlaybackMonitor(null);
+    isPrefetchRunning = false;
+    isMseFlushRunning = false;
+    return { gen: generation, signal: activeAbortController.signal };
+  }
+
+  function resetMediaState(clearOffscreenKey?: string): void {
+    const keyToClear = clearOffscreenKey ?? currentMediaKey;
+    if (keyToClear) {
+      void sendRuntimeMessage({
+        type: "CLEAR_OFFSCREEN_VIDEO_CACHE",
+        mediaKey: keyToClear,
+      });
+    }
+    filledMask = null;
+    scannedRanges = [];
+    currentSegments = [];
+    videoElapsedMs = 0;
+    fromCache = false;
+    hasRecordedFirstScan = false;
+    fatalErrorEncountered = false;
+    currentMode = "idle";
+    mseEncodedFragStarts = new Set<number>();
+    backoff.reset();
+  }
+
+  function getEffectiveDuration(): number {
+    if (currentMediaEl && Number.isFinite(currentMediaEl.duration) && currentMediaEl.duration > 0) {
+      if (currentMedia && Math.abs(currentMedia.duration - currentMediaEl.duration) > 0.5) {
+        currentMedia = { ...currentMedia, duration: currentMediaEl.duration };
+      }
+      currentMediaDuration = currentMediaEl.duration;
+      return currentMediaEl.duration;
+    }
+    return currentMedia?.duration ?? currentMediaDuration;
+  }
+
+  function getCurrentPlayhead(): number {
+    if (currentMediaEl && Number.isFinite(currentMediaEl.currentTime) && currentMediaEl.currentTime >= 0) {
+      return currentMediaEl.currentTime;
+    }
+    return latestPlaybackTime;
+  }
+
+  function computeScanProgress(duration: number): number {
+    if (!Number.isFinite(duration) || duration <= 0) return 0;
+    return Math.max(
+      0,
+      Math.min(100, Math.round((getTotalScannedSeconds(scannedRanges) / duration) * 100))
+    );
+  }
+
+  function buildScanningMessage(duration: number): string {
+    const pct = computeScanProgress(duration);
+    const backend = formatBackendLabel(activeBackend);
+    const parts = [pct > 0 ? `${pct}%` : "", backend].filter(Boolean);
+    return parts.length > 0 ? `Scanning locally (${parts.join(" · ")})...` : "Scanning locally...";
+  }
+
+  function buildReadyMessage(duration: number, cachedFlag: boolean): string {
+    const totalScanned = getTotalScannedSeconds(scannedRanges);
+    const segCount = currentSegments.length;
+    const partial = duration > 0 && !isFullMediaCovered(scannedRanges, duration);
+    if (partial) {
+      return segCount > 0
+        ? `Scanned ${formatTimeMMSS(totalScanned)} / ${formatTimeMMSS(duration)} · ${segCount} segment${segCount === 1 ? "" : "s"}`
+        : `Scanned ${formatTimeMMSS(totalScanned)} / ${formatTimeMMSS(duration)} · No sponsors yet`;
+    }
+    const prefix = cachedFlag ? "Cached locally" : "Full scan complete";
+    return segCount > 0
+      ? `${prefix} · ${segCount} segment${segCount === 1 ? "" : "s"}`
+      : `${prefix} · No sponsors detected`;
+  }
+
+  function reportStatus(
+    patch: Partial<AnalysisStatus> & { phase: AnalysisPhase; message: string }
+  ): void {
+    currentPhase = patch.phase;
+    const duration = getEffectiveDuration();
+    const status: AnalysisStatus = {
+      mediaKey: currentMediaKey,
+      hostname: currentMedia?.hostname ?? window.location.hostname,
+      title: currentMedia?.title ?? getCleanPageTitle(),
+      duration: duration > 0 ? duration : undefined,
+      acquisitionMode: currentMode,
+      activeBackend,
+      segments: currentSegments,
+      scannedRanges,
+      fromCache,
+      videoElapsedMs,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+    void sendRuntimeMessage({ type: "REPORT_STATUS", status });
+  }
+
+  function reportFatalInferenceError(msg: string): void {
+    fatalErrorEncountered = true;
+    stopLiveCapture();
+    clearMseFlushTimer();
+    clearUpgradePrefetchTimer();
+    isPrefetchRunning = false;
+    isMseFlushRunning = false;
+    reportStatus({
+      phase: "error",
+      message: "Local model unavailable",
+      error: msg,
+    });
+  }
+
+  async function encodeAndPredictSlice(params: {
+    gen: number;
+    signal: AbortSignal;
+    audioBase64?: string;
+    pcmFloat32Base64?: string;
+    pcmSampleRate?: number;
+    decodeStartSec: number;
+    keepStartSec: number;
+    keepEndSec: number | null;
+    isFinalPass: boolean;
+    runHeadPredict?: boolean;
+  }): Promise<boolean> {
+    if (isStale(params.gen, params.signal) || !currentMedia) return false;
+    const totalDuration = Math.max(getEffectiveDuration(), params.keepStartSec + 1);
+
+    const encResp = await sendRuntimeMessage<EncodeAudioBatchResponse>({
+      type: "ENCODE_AUDIO_BATCH",
+      mediaKey: currentMediaKey,
+      audioBase64: params.audioBase64,
+      pcmFloat32Base64: params.pcmFloat32Base64,
+      pcmSampleRate: params.pcmSampleRate,
+      decodeStartSec: params.decodeStartSec,
+      keepStartSec: params.keepStartSec,
+      keepEndSec: params.keepEndSec,
+      totalDuration,
+      backendPreference: currentSettings.inferenceBackend,
+    });
+    if (isStale(params.gen, params.signal)) return false;
+    if (!encResp?.ok) {
+      const errMsg = encResp?.error || "Local audio encoding failed";
+      if (isFatalModelErrorMessage(errMsg)) {
+        throw new FatalInferenceError(errMsg);
+      }
+      throw new Error(errMsg);
+    }
+
+    if (encResp.activeBackend && encResp.activeBackend !== "unknown") {
+      activeBackend = encResp.activeBackend;
+    }
+
+    const filledStart = encResp.filledStartSec ?? params.keepStartSec;
+    const filledEnd = encResp.filledEndSec ?? filledStart;
+    const startIdx = Math.max(0, Math.floor(filledStart));
+    const endIdx = Math.max(startIdx, Math.ceil(filledEnd));
+    let predElapsed = 0;
+
+    if (endIdx > startIdx) {
+      ensureFilledMaskCapacity(endIdx + 2);
+      filledMask!.fill(1, startIdx, endIdx);
+
+      if (params.runHeadPredict !== false) {
+        const island = findContiguousIslandAround(filledMask!, startIdx, endIdx);
+        const liveDur = Math.max(totalDuration, getEffectiveDuration(), filledEnd);
+        const predResp = await sendRuntimeMessage<PredictSponsorHeadResponse>({
+          type: "PREDICT_SPONSOR_HEAD",
+          mediaKey: currentMediaKey,
+          islandStartSec: island.start,
+          islandEndSec: island.end,
+          totalDuration: liveDur,
+          sponsorThreshold: currentSettings.sponsorThreshold,
+          otherThreshold: currentSettings.otherThreshold,
+          backendPreference: currentSettings.inferenceBackend,
+        });
+        if (isStale(params.gen, params.signal)) return false;
+        if (!predResp?.ok) {
+          const errMsg = predResp?.error || "Local SponsorSkipperNet prediction failed";
+          if (isFatalModelErrorMessage(errMsg)) {
+            throw new FatalInferenceError(errMsg);
+          }
+        } else {
+          if (predResp.activeBackend && predResp.activeBackend !== "unknown") {
+            activeBackend = predResp.activeBackend;
+          }
+          predElapsed = predResp.elapsedMs ?? 0;
+          currentSegments = stabilizeStreamingSegments({
+            existing: currentSegments,
+            incoming: predResp.segments ?? [],
+            islandStart: island.start,
+            islandEnd: island.end,
+            totalDuration: liveDur,
+            isFinalPass: params.isFinalPass,
+          });
+        }
+      }
+    }
+
+    const liveDur = Math.max(totalDuration, getEffectiveDuration(), filledEnd);
+    const clampDur = liveDur > 0 ? liveDur : Infinity;
+    if (filledEnd > filledStart + 0.2) {
+      scannedRanges = mergeTimeRanges(
+        [...scannedRanges, { start: filledStart, end: filledEnd }],
+        clampDur
+      );
+    }
+
+    const addedMs = Math.round((encResp.elapsedMs ?? 0) + predElapsed);
+    const addedSec = encResp.actualDurationSec ?? Math.max(0, filledEnd - filledStart);
+
+    const saveResp = await sendRuntimeMessage<SaveLocalScanResultResponse>({
+      type: "SAVE_LOCAL_SCAN_RESULT",
+      media: { ...currentMedia, duration: liveDur },
+      segments: currentSegments,
+      scannedRanges,
+      addedElapsedMs: addedMs,
+      addedAudioSec: addedSec,
+      isFirstScanForVideo: !hasRecordedFirstScan,
+    });
+    if (isStale(params.gen, params.signal)) return false;
+
+    hasRecordedFirstScan = true;
+    if (saveResp?.ok) {
+      currentSegments = saveResp.segments;
+      scannedRanges = mergeTimeRanges(saveResp.scannedRanges, clampDur);
+      videoElapsedMs = saveResp.videoElapsedMs;
+    } else {
+      videoElapsedMs += addedMs;
+    }
+
+    skipController.setSegments(currentSegments, liveDur, scannedRanges);
+    return true;
+  }
+
+  async function processFmp4Buffer(
+    audioBuf: ArrayBuffer,
+    gen: number,
+    signal: AbortSignal,
+    overrideKeepStartSec?: number
+  ): Promise<void> {
+    const isWebm = looksLikeWebmHeader(new Uint8Array(audioBuf));
+    const rawBatches = isWebm
+      ? sliceWebmForDecoding(audioBuf, BATCH_DURATION_SEC, BATCH_OVERLAP_FRAGMENTS)
+      : sliceFmp4ForDecoding(audioBuf, BATCH_DURATION_SEC, BATCH_OVERLAP_FRAGMENTS);
+    if (rawBatches.length === 0) return;
+
+    const totalDur = getEffectiveDuration();
+    const batchItems = rawBatches.map((b, idx) => {
+      const nextStart = idx + 1 < rawBatches.length ? rawBatches[idx + 1].startSec : totalDur;
+      const endSec = Math.max(
+        b.startSec + 1,
+        idx + 1 < rawBatches.length
+          ? nextStart
+          : Math.max(totalDur, b.startSec + Math.max(1, b.estimatedDurationSec))
+      );
+      const effectiveKeepStart =
+        idx === 0 && typeof overrideKeepStartSec === "number" && Number.isFinite(overrideKeepStartSec)
+          ? Math.max(b.keepStartSec, overrideKeepStartSec)
+          : b.keepStartSec;
+      return {
+        raw: { ...b, keepStartSec: effectiveKeepStart },
+        coreStartSec: effectiveKeepStart,
+        coreEndSec: totalDur > 0 ? Math.min(endSec, totalDur) : endSec,
+      };
+    });
+
+    const remaining = new Set<number>();
+    for (let i = 0; i < batchItems.length; i++) {
+      const item = batchItems[i];
+      if (item.coreEndSec > item.coreStartSec + 3) {
+        const missing = subtractCoveredRanges(
+          { start: item.coreStartSec, end: item.coreEndSec },
+          scannedRanges,
+          3.0
+        );
+        if (missing.length === 0) continue;
+      }
+      remaining.add(i);
+    }
+
+    let batchesProcessed = 0;
+    let batchesSincePredict = 0;
+
+    while (remaining.size > 0) {
+      if (isStale(gen, signal)) return;
+      const playhead = getCurrentPlayhead();
+      const nextIdx = pickNextBatchIndex(remaining, batchItems, playhead);
+      if (nextIdx === null) break;
+      remaining.delete(nextIdx);
+      batchesProcessed += 1;
+      batchesSincePredict += 1;
+
+      const item = batchItems[nextIdx];
+      const b = item.raw;
+      const dur = getEffectiveDuration();
+      reportStatus({
+        phase: "scanning_local",
+        progress: computeScanProgress(dur),
+        message: buildScanningMessage(dur),
+      });
+
+      const isFinalPass = remaining.size === 0;
+      const nearPlayback =
+        playhead >= item.coreStartSec - 15 && playhead <= item.coreEndSec + 90;
+      const shouldPredictNow =
+        isFinalPass || batchesProcessed <= 2 || batchesSincePredict >= 3 || nearPlayback;
+      if (shouldPredictNow) batchesSincePredict = 0;
+
+      const ok = await encodeAndPredictSlice({
+        gen,
+        signal,
+        audioBase64: uint8ArrayToBase64(new Uint8Array(b.buffer)),
+        decodeStartSec: b.decodeStartSec,
+        keepStartSec: b.keepStartSec,
+        keepEndSec: Number.isFinite(b.keepEndSec) ? b.keepEndSec : null,
+        isFinalPass,
+        runHeadPredict: shouldPredictNow,
+      });
+      if (!ok || isStale(gen, signal)) return;
+    }
+  }
+
+  /**
+   * Fetch a byte range across a track's observed CDN mirrors, automatically failing over
+   * when an edge mirror expires or rejects a request.
+   */
+  async function fetchRangeWithMirrorFailover(params: {
+    signature: string | null;
+    primaryUrl: string;
+    rangeHeader?: string;
+    preferQueryRange?: boolean;
+    maxBytes: number;
+    allowSimpleGetFallback?: boolean;
+    abortIfVideoOnly?: boolean;
+    signal: AbortSignal;
+  }): Promise<{ resp: FetchedMediaBytes; usedUrl: string }> {
+    const candidates: string[] = [];
+    if (params.primaryUrl) candidates.push(params.primaryUrl);
+    if (params.signature) {
+      for (const m of sniffer.getMirrorUrlsForTrack(params.signature)) {
+        if (!candidates.includes(m)) candidates.push(m);
+      }
+    }
+
+    let lastResp: FetchedMediaBytes = {
+      ok: false,
+      status: 0,
+      contentType: "",
+      contentRange: "",
+      contentLength: 0,
+      error: "No mirror URLs available",
+    };
+
+    for (const mirrorUrl of candidates.slice(0, 5)) {
+      if (params.signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const resp = await fetchMediaBytes(mirrorUrl, {
+        rangeHeader: params.rangeHeader,
+        preferQueryRange: params.preferQueryRange,
+        maxBytes: params.maxBytes,
+        allowSimpleGetFallback: params.allowSimpleGetFallback,
+        abortIfVideoOnly: params.abortIfVideoOnly,
+        signal: params.signal,
+      });
+      if (resp.videoOnly) {
+        return { resp, usedUrl: mirrorUrl };
+      }
+      if (resp.ok && resp.bytes) {
+        return { resp, usedUrl: mirrorUrl };
+      }
+      lastResp = resp;
+      if (params.signature) {
+        sniffer.markMirrorFailed(params.signature, mirrorUrl);
+      }
+    }
+
+    return { resp: lastResp, usedUrl: params.primaryUrl };
+  }
+
+  /**
+   * Execute sidx-guided playback-priority batch scanning with ±1 overlap subsegments
+   * and automatic multi-mirror failover.
+   */
+  async function runSidxGuidedPrefetch(params: {
+    signature: string | null;
+    activeMirrorUrl: string;
+    preferQueryRange?: boolean;
+    initSegment: Uint8Array;
+    timescale: number;
+    sidx: ReturnType<typeof parseSidxBox> & {};
+    gen: number;
+    signal: AbortSignal;
+  }): Promise<boolean> {
+    const batches: ByteRangeSlice[] = planSidxPrefetchBatches(
+      params.sidx,
+      0,
+      BATCH_DURATION_SEC,
+      MAX_SIDX_BATCHES,
+      BATCH_OVERLAP_FRAGMENTS
+    );
+    if (batches.length === 0) return false;
+
+    const sidxTotalDur = params.sidx.entries.reduce(
+      (maxEnd, e) => (e.referenceType === 0 ? Math.max(maxEnd, e.endSec) : maxEnd),
+      0
+    );
+    if (sidxTotalDur > 0 && getEffectiveDuration() <= 0 && currentMedia) {
+      currentMedia = { ...currentMedia, duration: sidxTotalDur };
+      currentMediaDuration = sidxTotalDur;
+    }
+
+    const remaining = new Set<number>();
+    for (let i = 0; i < batches.length; i++) {
+      const b = batches[i];
+      const cStart = b.coreStartSec ?? b.estimatedStartSec ?? 0;
+      const cEnd = b.coreEndSec ?? b.estimatedEndSec ?? cStart + BATCH_DURATION_SEC;
+      if (cEnd > cStart + 3) {
+        const missing = subtractCoveredRanges({ start: cStart, end: cEnd }, scannedRanges, 3.0);
+        if (missing.length === 0) continue;
+      }
+      remaining.add(i);
+    }
+
+    let activeUrl = params.activeMirrorUrl;
+    let consecutiveSliceFailures = 0;
+    let batchesProcessed = 0;
+    let batchesSincePredict = 0;
+
+    while (remaining.size > 0) {
+      if (isStale(params.gen, params.signal)) return false;
+
+      const playhead = getCurrentPlayhead();
+      const batchIdx = pickNextBatchIndex(remaining, batches, playhead);
+      if (batchIdx === null) break;
+      remaining.delete(batchIdx);
+      batchesProcessed += 1;
+      batchesSincePredict += 1;
+
+      const sl = batches[batchIdx];
+      const dur = Math.max(getEffectiveDuration(), sidxTotalDur);
+      reportStatus({
+        phase: "scanning_local",
+        progress: computeScanProgress(dur),
+        message: buildScanningMessage(dur),
+      });
+
+      const { resp, usedUrl } = await fetchRangeWithMirrorFailover({
+        signature: params.signature,
+        primaryUrl: activeUrl,
+        rangeHeader: sl.rangeHeader,
+        preferQueryRange: params.preferQueryRange,
+        maxBytes: 12 * 1024 * 1024,
+        signal: params.signal,
+      });
+      if (isStale(params.gen, params.signal)) return false;
+
+      if (!resp.ok || !resp.bytes) {
+        consecutiveSliceFailures += 1;
+        if (consecutiveSliceFailures >= 3) {
+          break;
+        }
+        continue;
+      }
+
+      consecutiveSliceFailures = 0;
+      activeUrl = usedUrl;
+      const fragBytes = resp.bytes;
+
+      const combined = new Uint8Array(params.initSegment.byteLength + fragBytes.byteLength);
+      combined.set(params.initSegment, 0);
+      combined.set(fragBytes, params.initSegment.byteLength);
+
+      // Align timestamps directly from actual moof tfdt boxes (with sidx fallback) for 1:1 parity
+      const decodeStartSec =
+        readFirstMoofTimestampSec(fragBytes, params.timescale, 0) ??
+        sl.estimatedStartSec ??
+        0;
+      const coreOffset = sl.coreByteOffsetInSlice ?? 0;
+      const keepStartSec =
+        (coreOffset === 0
+          ? decodeStartSec
+          : readFirstMoofTimestampSec(fragBytes, params.timescale, coreOffset)) ??
+        sl.coreStartSec ??
+        decodeStartSec;
+
+      const isLastChronological = batchIdx === batches.length - 1;
+      let keepEndSec: number | null = null;
+      if (!isLastChronological) {
+        if (sl.hasRightOverlap && typeof sl.coreByteEndOffsetInSlice === "number") {
+          keepEndSec =
+            readFirstMoofTimestampSec(fragBytes, params.timescale, sl.coreByteEndOffsetInSlice) ??
+            sl.coreEndSec ??
+            null;
+        } else {
+          keepEndSec = sl.coreEndSec ?? null;
+        }
+      }
+
+      const isFinalPass = remaining.size === 0;
+      const coreEnd = keepEndSec ?? sl.coreEndSec ?? keepStartSec + BATCH_DURATION_SEC;
+      const nearPlayback = playhead >= keepStartSec - 15 && playhead <= coreEnd + 90;
+      const shouldPredictNow =
+        isFinalPass || batchesProcessed <= 2 || batchesSincePredict >= 3 || nearPlayback;
+      if (shouldPredictNow) batchesSincePredict = 0;
+
+      const ok = await encodeAndPredictSlice({
+        gen: params.gen,
+        signal: params.signal,
+        audioBase64: uint8ArrayToBase64(combined),
+        decodeStartSec,
+        keepStartSec,
+        keepEndSec,
+        isFinalPass,
+        runHeadPredict: shouldPredictNow,
+      });
+      if (!ok || isStale(params.gen, params.signal)) return false;
+    }
+
+    return scannedRanges.length > 0;
+  }
+
+  /**
+   * Execute WebM Cues-guided playback-priority batch scanning with ±1 overlap clusters
+   * and automatic multi-mirror failover (analogous to ISO BMFF sidx prefetch).
+   */
+  async function runWebmCuesPrefetch(params: {
+    signature: string | null;
+    activeMirrorUrl: string;
+    preferQueryRange?: boolean;
+    initSegment: Uint8Array;
+    timestampScaleNs: number;
+    cues: ParsedWebmCues;
+    gen: number;
+    signal: AbortSignal;
+  }): Promise<boolean> {
+    const batches: ByteRangeSlice[] = planWebmCuesPrefetchBatches(
+      params.cues,
+      0,
+      BATCH_DURATION_SEC,
+      MAX_SIDX_BATCHES,
+      BATCH_OVERLAP_FRAGMENTS
+    );
+    if (batches.length === 0) return false;
+
+    const cuesTotalDur = params.cues.entries.reduce((maxEnd, e) => Math.max(maxEnd, e.endSec), 0);
+    if (cuesTotalDur > 0 && getEffectiveDuration() <= 0 && currentMedia) {
+      currentMedia = { ...currentMedia, duration: cuesTotalDur };
+      currentMediaDuration = cuesTotalDur;
+    }
+
+    const remaining = new Set<number>();
+    for (let i = 0; i < batches.length; i++) {
+      const b = batches[i];
+      const cStart = b.coreStartSec ?? b.estimatedStartSec ?? 0;
+      const cEnd = b.coreEndSec ?? b.estimatedEndSec ?? cStart + BATCH_DURATION_SEC;
+      if (cEnd > cStart + 3) {
+        const missing = subtractCoveredRanges({ start: cStart, end: cEnd }, scannedRanges, 3.0);
+        if (missing.length === 0) continue;
+      }
+      remaining.add(i);
+    }
+
+    let activeUrl = params.activeMirrorUrl;
+    let consecutiveSliceFailures = 0;
+    let batchesProcessed = 0;
+    let batchesSincePredict = 0;
+
+    while (remaining.size > 0) {
+      if (isStale(params.gen, params.signal)) return false;
+
+      const playhead = getCurrentPlayhead();
+      const batchIdx = pickNextBatchIndex(remaining, batches, playhead);
+      if (batchIdx === null) break;
+      remaining.delete(batchIdx);
+      batchesProcessed += 1;
+      batchesSincePredict += 1;
+
+      const sl = batches[batchIdx];
+      const dur = Math.max(getEffectiveDuration(), cuesTotalDur);
+      reportStatus({
+        phase: "scanning_local",
+        progress: computeScanProgress(dur),
+        message: buildScanningMessage(dur),
+      });
+
+      const { resp, usedUrl } = await fetchRangeWithMirrorFailover({
+        signature: params.signature,
+        primaryUrl: activeUrl,
+        rangeHeader: sl.rangeHeader,
+        preferQueryRange: params.preferQueryRange,
+        maxBytes: 12 * 1024 * 1024,
+        signal: params.signal,
+      });
+      if (isStale(params.gen, params.signal)) return false;
+
+      if (!resp.ok || !resp.bytes) {
+        consecutiveSliceFailures += 1;
+        if (consecutiveSliceFailures >= 3) {
+          break;
+        }
+        continue;
+      }
+
+      consecutiveSliceFailures = 0;
+      activeUrl = usedUrl;
+
+      const { clusters } = extractWebmClusters(resp.bytes, params.timestampScaleNs, true);
+      if (clusters.length === 0) {
+        consecutiveSliceFailures += 1;
+        if (consecutiveSliceFailures >= 3) break;
+        continue;
+      }
+
+      const assembled = assembleWebmClusters(params.initSegment, clusters, params.timestampScaleNs);
+      if (!assembled) continue;
+
+      const decodeStartSec = assembled.decodeStartSec;
+      const keepStartSec = sl.coreStartSec ?? decodeStartSec;
+      const isLastChronological = batchIdx === batches.length - 1;
+      const keepEndSec = isLastChronological ? null : (sl.coreEndSec ?? null);
+
+      const isFinalPass = remaining.size === 0;
+      const coreEnd = keepEndSec ?? sl.coreEndSec ?? keepStartSec + BATCH_DURATION_SEC;
+      const nearPlayback = playhead >= keepStartSec - 15 && playhead <= coreEnd + 90;
+      const shouldPredictNow =
+        isFinalPass || batchesProcessed <= 2 || batchesSincePredict >= 3 || nearPlayback;
+      if (shouldPredictNow) batchesSincePredict = 0;
+
+      const ok = await encodeAndPredictSlice({
+        gen: params.gen,
+        signal: params.signal,
+        audioBase64: uint8ArrayToBase64(new Uint8Array(assembled.buffer)),
+        decodeStartSec,
+        keepStartSec,
+        keepEndSec,
+        isFinalPass,
+        runHeadPredict: shouldPredictNow,
+      });
+      if (!ok || isStale(params.gen, params.signal)) return false;
+    }
+
+    return scannedRanges.length > 0;
+  }
+
+  /**
+   * Tier 1: Speculative prefetching on verified audio network streams or direct media src.
+   * Supports both ISO BMFF (fMP4 `sidx`) and WebM/EBML (`Cues`), query-range (`?range=`)
+   * zero-preflight delivery, container video-only filtering, and CDN mirror failover.
+   */
+  async function trySpeculativePrefetch(
+    mediaEl: HTMLMediaElement,
+    gen: number,
+    signal: AbortSignal
+  ): Promise<boolean> {
+    if (!currentSettings.speculativePrefetch || isPrefetchRunning || fatalErrorEncountered) {
+      return false;
+    }
+
+    const candidates: Array<{
+      signature: string | null;
+      url: string;
+      mirrorUrls: string[];
+      totalBytes: number;
+      usesQueryRange: boolean;
+      score: number;
+      verdict: RankedAudioCandidate["verdict"];
+      mseSizeMatches: number;
+      isDirect: boolean;
+    }> = [];
+
+    const ranked: RankedAudioCandidate[] = sniffer.getRankedAudioCandidates();
+    for (const cand of ranked) {
+      candidates.push({
+        signature: cand.signature,
+        url: cand.url,
+        mirrorUrls: cand.mirrorUrls,
+        totalBytes: cand.totalBytes,
+        usesQueryRange: cand.usesQueryRange,
+        score: cand.score,
+        verdict: cand.verdict,
+        mseSizeMatches: cand.mseSizeMatches,
+        isDirect: false,
+      });
+    }
+
+    const directSrc = mediaEl.currentSrc || mediaEl.src || "";
+    if (directSrc.startsWith("http://") || directSrc.startsWith("https://")) {
+      if (!candidates.some((c) => c.mirrorUrls.includes(directSrc))) {
+        candidates.push({
+          signature: null,
+          url: directSrc,
+          mirrorUrls: [directSrc],
+          totalBytes: 0,
+          usesQueryRange: usesQueryRangeProtocol(directSrc),
+          score: 200,
+          verdict: "unknown",
+          mseSizeMatches: 0,
+          isDirect: true,
+        });
+      }
+    }
+
+    if (candidates.length === 0 || !backoff.canProbe()) {
+      return false;
+    }
+
+    isPrefetchRunning = true;
+    let deferredMuxedCandidate: {
+      signature: string | null;
+      activeMirrorUrl: string;
+      preferQueryRange: boolean;
+      totalBytes: number;
+      probeBytes: Uint8Array;
+      isFullFile: boolean;
+      contentRange: string;
+    } | null = null;
+
+    try {
+      for (const cand of candidates) {
+        if (isStale(gen, signal)) return false;
+        const targetUrl = cand.url;
+
+        currentMode = cand.isDirect ? "direct" : "prefetch";
+        reportStatus({
+          phase: "fetching_audio",
+          progress: computeScanProgress(getEffectiveDuration()),
+          message: "Probing audio stream for local scan...",
+        });
+
+        // Strategy B: Sequential segment URL template guessing (e.g. seg-12.m4s, ?sq=12)
+        const seqPattern = detectSequentialUrlPattern(targetUrl);
+        if (seqPattern && backoff.canProbe()) {
+          const mseTrack = sniffer.getPrimaryMseTrack();
+          const guessedUrls = [targetUrl, ...guessNextSegmentUrls(targetUrl, 8)];
+          const guessedBuffers: Uint8Array[] = [];
+
+          for (const guessUrl of guessedUrls) {
+            if (isStale(gen, signal) || !backoff.canProbe()) break;
+            const resp = await fetchMediaBytes(guessUrl, {
+              maxBytes: 4 * 1024 * 1024,
+              signal,
+            });
+            if (isStale(gen, signal)) return false;
+            if (!resp.ok || !resp.bytes) {
+              backoff.recordFailure(resp.status);
+              continue;
+            }
+            backoff.recordSuccess();
+            guessedBuffers.push(resp.bytes);
+          }
+
+          if (guessedBuffers.length > 0) {
+            const initSeg = mseTrack?.initSegment;
+            const totalBytes =
+              (initSeg?.byteLength ?? 0) +
+              guessedBuffers.reduce((acc, b) => acc + b.byteLength, 0);
+            const merged = new Uint8Array(totalBytes);
+            let pos = 0;
+            if (initSeg) {
+              merged.set(initSeg, 0);
+              pos += initSeg.byteLength;
+            }
+            for (const buf of guessedBuffers) {
+              merged.set(buf, pos);
+              pos += buf.byteLength;
+            }
+            try {
+              await processFmp4Buffer(merged.buffer, gen, signal);
+              if (scannedRanges.length > 0) return true;
+            } catch (err) {
+              if (err instanceof FatalInferenceError) throw err;
+              // Fall through to Strategy A if container needs full header probing
+            }
+          }
+        }
+
+        // Fast Path: For small high-confidence audio streams, perform a single CORS-safelisted
+        // clean GET (no Range header -> zero OPTIONS preflight). For larger query-range DASH
+        // streams (> 6 MB), prefer 64 KB header probing + Cues/sidx playback-priority batching
+        // so the first 60s around the playhead decodes immediately without waiting for full download.
+        const fullGetCap = cand.usesQueryRange ? 6 * 1024 * 1024 : SIMPLE_FULL_GET_MAX_BYTES;
+        const preferSingleFullGet =
+          !seqPattern &&
+          cand.totalBytes > 0 &&
+          cand.totalBytes <= fullGetCap &&
+          (cand.verdict === "audio" || cand.mseSizeMatches > 0 || cand.score >= 400);
+
+        if (preferSingleFullGet) {
+          const fullGet = await fetchRangeWithMirrorFailover({
+            signature: cand.signature,
+            primaryUrl: targetUrl,
+            rangeHeader: undefined,
+            preferQueryRange: cand.usesQueryRange,
+            maxBytes: DIRECT_FETCH_MAX_BYTES,
+            abortIfVideoOnly: true,
+            signal,
+          });
+          if (isStale(gen, signal)) return false;
+
+          if (fullGet.resp.videoOnly) {
+            if (cand.signature) sniffer.markTrackVerdict(cand.signature, "video_only");
+            continue;
+          }
+
+          if (fullGet.resp.ok && fullGet.resp.bytes) {
+            const fullBuf = fullGet.resp.bytes.buffer.slice(
+              fullGet.resp.bytes.byteOffset,
+              fullGet.resp.bytes.byteOffset + fullGet.resp.bytes.byteLength
+            ) as ArrayBuffer;
+            if (isContainerVideoOnly(fullBuf)) {
+              if (cand.signature) sniffer.markTrackVerdict(cand.signature, "video_only");
+              continue;
+            }
+            if (cand.signature) {
+              if (looksLikeWebmHeader(fullGet.resp.bytes)) {
+                const wInfo = inspectWebmTracks(fullBuf);
+                if (wInfo.hasTracks && wInfo.hasAudio) {
+                  sniffer.markTrackVerdict(cand.signature, wInfo.hasVideo ? "muxed" : "audio");
+                }
+              } else {
+                const fullInfo = inspectIsoBmffTracks(fullBuf);
+                if (fullInfo.hasMoov && fullInfo.hasAudio) {
+                  sniffer.markTrackVerdict(cand.signature, fullInfo.hasVideo ? "muxed" : "audio");
+                }
+              }
+            }
+            try {
+              await processFmp4Buffer(fullBuf, gen, signal);
+              if (scannedRanges.length > 0) return true;
+            } catch (err) {
+              if (err instanceof FatalInferenceError) throw err;
+            }
+            continue;
+          }
+        }
+
+        // Strategy A: Probe initial bytes (64KB) with mirror failover to inspect ISO BMFF or WebM.
+        // Uses `?range=` query delivery when supported (zero CORS preflight).
+        const { resp: probeResp, usedUrl } = await fetchRangeWithMirrorFailover({
+          signature: cand.signature,
+          primaryUrl: targetUrl,
+          rangeHeader: `bytes=0-${SIDX_PROBE_BYTES - 1}`,
+          preferQueryRange: cand.usesQueryRange,
+          maxBytes: DIRECT_FETCH_MAX_BYTES,
+          allowSimpleGetFallback: !cand.usesQueryRange,
+          abortIfVideoOnly: true,
+          signal,
+        });
+        if (isStale(gen, signal)) return false;
+
+        if (probeResp.videoOnly) {
+          if (cand.signature) sniffer.markTrackVerdict(cand.signature, "video_only");
+          continue;
+        }
+
+        if (!probeResp.ok || !probeResp.bytes) {
+          continue;
+        }
+
+        let probeBytes = probeResp.bytes;
+        let probeBuffer = probeBytes.buffer.slice(
+          probeBytes.byteOffset,
+          probeBytes.byteOffset + probeBytes.byteLength
+        ) as ArrayBuffer;
+
+        // Query-range servers return HTTP 200 even for a 64 KB partial slice — distinguish true
+        // full-file responses from 64 KB query-range probe slices!
+        const isFullFileProbe =
+          probeResp.status === 200 &&
+          (!probeResp.usedQueryRange ||
+            probeBytes.byteLength < SIDX_PROBE_BYTES ||
+            (cand.totalBytes > 0 && probeBytes.byteLength >= cand.totalBytes));
+
+        // --- Branch A-WebM: EBML / Matroska / WebM container (e.g. Opus audio streams) ---
+        if (looksLikeWebmHeader(probeBytes)) {
+          const webmInfo = inspectWebmTracks(probeBuffer);
+          if (webmInfo.hasTracks && !webmInfo.hasAudio && webmInfo.hasVideo) {
+            if (cand.signature) sniffer.markTrackVerdict(cand.signature, "video_only");
+            continue;
+          }
+          if (webmInfo.hasTracks && webmInfo.hasAudio) {
+            if (cand.signature) {
+              sniffer.markTrackVerdict(cand.signature, webmInfo.hasVideo ? "muxed" : "audio");
+            }
+            if (
+              webmInfo.hasVideo &&
+              !deferredMuxedCandidate &&
+              cand !== candidates[candidates.length - 1]
+            ) {
+              deferredMuxedCandidate = {
+                signature: cand.signature,
+                activeMirrorUrl: usedUrl,
+                preferQueryRange: cand.usesQueryRange,
+                totalBytes: cand.totalBytes,
+                probeBytes,
+                isFullFile: isFullFileProbe,
+                contentRange: probeResp.contentRange,
+              };
+              continue;
+            }
+          }
+
+          if (isFullFileProbe) {
+            try {
+              await processFmp4Buffer(probeBuffer, gen, signal);
+              if (scannedRanges.length > 0) return true;
+            } catch (err) {
+              if (err instanceof FatalInferenceError) throw err;
+            }
+            continue;
+          }
+
+          const parsedRangeW = probeResp.contentRange
+            ? parseContentRangeHeader(probeResp.contentRange)
+            : null;
+          const knownTotalW = parsedRangeW?.total ?? (cand.totalBytes > 0 ? cand.totalBytes : 0);
+
+          // Resolve WebM Cues (either already inside initial 64 KB probe or via 1 targeted range fetch)
+          let webmCues: ParsedWebmCues | null = null;
+          if (webmInfo.cuesInBuffer) {
+            webmCues = parseWebmCues({
+              buffer: probeBuffer,
+              cuesOffsetInBuffer: webmInfo.cuesInBuffer.offset,
+              segmentDataOffset: webmInfo.segmentDataOffset,
+              timestampScaleNs: webmInfo.timestampScaleNs,
+              totalFileBytes: knownTotalW || undefined,
+              cuesFileOffset: webmInfo.cuesFileOffset,
+              durationSec: webmInfo.durationSec || getEffectiveDuration(),
+            });
+          } else if (
+            webmInfo.cuesDeclaredEnd &&
+            webmInfo.cuesDeclaredEnd > probeBytes.byteLength &&
+            webmInfo.cuesDeclaredEnd <= MAX_SIDX_HEADER_BYTES &&
+            webmInfo.cuesFileOffset !== null
+          ) {
+            const cuesResp = await fetchRangeWithMirrorFailover({
+              signature: cand.signature,
+              primaryUrl: usedUrl,
+              rangeHeader: `bytes=${webmInfo.cuesFileOffset}-${webmInfo.cuesDeclaredEnd - 1}`,
+              preferQueryRange: cand.usesQueryRange,
+              maxBytes: MAX_SIDX_HEADER_BYTES,
+              signal,
+            });
+            if (isStale(gen, signal)) return false;
+            if (cuesResp.resp.ok && cuesResp.resp.bytes) {
+              const cBuf = cuesResp.resp.bytes.buffer.slice(
+                cuesResp.resp.bytes.byteOffset,
+                cuesResp.resp.bytes.byteOffset + cuesResp.resp.bytes.byteLength
+              ) as ArrayBuffer;
+              webmCues = parseWebmCues({
+                buffer: cBuf,
+                cuesOffsetInBuffer: 0,
+                segmentDataOffset: webmInfo.segmentDataOffset,
+                timestampScaleNs: webmInfo.timestampScaleNs,
+                totalFileBytes: knownTotalW || undefined,
+                cuesFileOffset: webmInfo.cuesFileOffset,
+                durationSec: webmInfo.durationSec || getEffectiveDuration(),
+              });
+            }
+          } else if (webmInfo.cuesFileOffset !== null && webmInfo.cuesFileOffset >= 0) {
+            const fetchStart = webmInfo.cuesFileOffset;
+            const fetchEnd =
+              knownTotalW > fetchStart
+                ? Math.min(knownTotalW - 1, fetchStart + 256 * 1024 - 1)
+                : fetchStart + 128 * 1024 - 1;
+            const cuesResp = await fetchRangeWithMirrorFailover({
+              signature: cand.signature,
+              primaryUrl: usedUrl,
+              rangeHeader: `bytes=${fetchStart}-${fetchEnd}`,
+              preferQueryRange: cand.usesQueryRange,
+              maxBytes: MAX_SIDX_HEADER_BYTES,
+              signal,
+            });
+            if (isStale(gen, signal)) return false;
+            if (cuesResp.resp.ok && cuesResp.resp.bytes) {
+              const cBuf = cuesResp.resp.bytes.buffer.slice(
+                cuesResp.resp.bytes.byteOffset,
+                cuesResp.resp.bytes.byteOffset + cuesResp.resp.bytes.byteLength
+              ) as ArrayBuffer;
+              webmCues = parseWebmCues({
+                buffer: cBuf,
+                cuesOffsetInBuffer: 0,
+                segmentDataOffset: webmInfo.segmentDataOffset,
+                timestampScaleNs: webmInfo.timestampScaleNs,
+                totalFileBytes: knownTotalW || undefined,
+                cuesFileOffset: webmInfo.cuesFileOffset,
+                durationSec: webmInfo.durationSec || getEffectiveDuration(),
+              });
+            }
+          }
+
+          if (webmCues && webmCues.entries.length > 0 && webmInfo.initSegment) {
+            try {
+              const ok = await runWebmCuesPrefetch({
+                signature: cand.signature,
+                activeMirrorUrl: usedUrl,
+                preferQueryRange: cand.usesQueryRange,
+                initSegment: webmInfo.initSegment,
+                timestampScaleNs: webmInfo.timestampScaleNs,
+                cues: webmCues,
+                gen,
+                signal,
+              });
+              if (ok) return true;
+            } catch (err) {
+              if (err instanceof FatalInferenceError) throw err;
+            }
+            continue;
+          }
+
+          // WebM without parseable Cues: if total size is modest, extrapolate byte ranges
+          if (knownTotalW > probeBytes.byteLength && knownTotalW <= DIRECT_FETCH_MAX_BYTES) {
+            const extraSlices = planByteRangeExtrapolation({
+              lastObservedByteEnd: probeBytes.byteLength - 1,
+              totalBytes: knownTotalW,
+              chunkBytes: 4 * 1024 * 1024,
+              maxSlices: 6,
+            });
+            const parts: Uint8Array[] = [probeBytes];
+            let activeUrl = usedUrl;
+            for (const sl of extraSlices) {
+              if (isStale(gen, signal)) return false;
+              const r = await fetchRangeWithMirrorFailover({
+                signature: cand.signature,
+                primaryUrl: activeUrl,
+                rangeHeader: sl.rangeHeader,
+                preferQueryRange: cand.usesQueryRange,
+                maxBytes: 8 * 1024 * 1024,
+                signal,
+              });
+              if (!r.resp.ok || !r.resp.bytes) break;
+              activeUrl = r.usedUrl;
+              parts.push(r.resp.bytes);
+            }
+            const total = parts.reduce((acc, p) => acc + p.byteLength, 0);
+            const merged = new Uint8Array(total);
+            let off = 0;
+            for (const p of parts) {
+              merged.set(p, off);
+              off += p.byteLength;
+            }
+            try {
+              await processFmp4Buffer(merged.buffer, gen, signal);
+              if (scannedRanges.length > 0) return true;
+            } catch (err) {
+              if (err instanceof FatalInferenceError) throw err;
+            }
+          }
+          continue;
+        }
+
+        // --- Branch A-ISO BMFF: fMP4 / MP4 / M4A container ---
+        let info = inspectIsoBmffTracks(probeBuffer);
+
+        // Immediately skip pure video-only ISO BMFF tracks (hdlr === "vide", no "soun")!
+        if (info.hasMoov && !info.hasAudio && info.hasVideo) {
+          if (cand.signature) {
+            sniffer.markTrackVerdict(cand.signature, "video_only");
+          }
+          continue;
+        }
+
+        if (info.hasMoov && info.hasAudio) {
+          if (cand.signature) {
+            sniffer.markTrackVerdict(cand.signature, info.hasVideo ? "muxed" : "audio");
+          }
+          // If this is a muxed audio+video container and there are still unchecked candidates,
+          // defer it so a smaller dedicated audio-only track wins first!
+          if (info.hasVideo && !deferredMuxedCandidate && cand !== candidates[candidates.length - 1]) {
+            deferredMuxedCandidate = {
+              signature: cand.signature,
+              activeMirrorUrl: usedUrl,
+              preferQueryRange: cand.usesQueryRange,
+              totalBytes: cand.totalBytes,
+              probeBytes,
+              isFullFile: isFullFileProbe,
+              contentRange: probeResp.contentRange,
+            };
+            continue;
+          }
+        }
+
+        // If sidx box header is present but extends beyond initial 64KB probe, fetch complete sidx!
+        if (
+          !info.hasSidx &&
+          info.sidxDeclaredEnd &&
+          info.sidxDeclaredEnd > probeBytes.byteLength &&
+          info.sidxDeclaredEnd <= MAX_SIDX_HEADER_BYTES
+        ) {
+          const fullHeader = await fetchRangeWithMirrorFailover({
+            signature: cand.signature,
+            primaryUrl: usedUrl,
+            rangeHeader: `bytes=0-${info.sidxDeclaredEnd - 1}`,
+            preferQueryRange: cand.usesQueryRange,
+            maxBytes: MAX_SIDX_HEADER_BYTES,
+            signal,
+          });
+          if (isStale(gen, signal)) return false;
+          if (fullHeader.resp.ok && fullHeader.resp.bytes) {
+            probeBytes = fullHeader.resp.bytes;
+            probeBuffer = probeBytes.buffer.slice(
+              probeBytes.byteOffset,
+              probeBytes.byteOffset + probeBytes.byteLength
+            ) as ArrayBuffer;
+            info = inspectIsoBmffTracks(probeBuffer);
+          }
+        }
+
+        // Case A1: Server returned full file
+        if (isFullFileProbe) {
+          try {
+            await processFmp4Buffer(probeBuffer, gen, signal);
+            if (scannedRanges.length > 0) return true;
+          } catch (err) {
+            if (err instanceof FatalInferenceError) throw err;
+          }
+          continue;
+        }
+
+        // Case A2: ISO BMFF `sidx` box found -> playback-priority batch prefetch with ±1 overlap!
+        // Works for ANY duration / file size without needing the entire file in memory.
+        const sidx = parseSidxBox(probeBuffer, 0);
+        if (sidx && sidx.entries.length > 0 && info.initSegment) {
+          try {
+            const ok = await runSidxGuidedPrefetch({
+              signature: cand.signature,
+              activeMirrorUrl: usedUrl,
+              preferQueryRange: cand.usesQueryRange,
+              initSegment: info.initSegment,
+              timescale: info.timescale,
+              sidx,
+              gen,
+              signal,
+            });
+            if (ok) return true;
+          } catch (err) {
+            if (err instanceof FatalInferenceError) throw err;
+          }
+          continue;
+        }
+
+        // Case A3: Non-sidx rangeable audio stream of modest total size -> extrapolate byte ranges
+        const parsedRange = probeResp.contentRange
+          ? parseContentRangeHeader(probeResp.contentRange)
+          : null;
+        const knownTotal = parsedRange?.total ?? (cand.totalBytes > 0 ? cand.totalBytes : null);
+        const lastObservedEnd = parsedRange?.end ?? probeBytes.byteLength - 1;
+        if (knownTotal && knownTotal <= DIRECT_FETCH_MAX_BYTES) {
+          const extraSlices = planByteRangeExtrapolation({
+            lastObservedByteEnd: lastObservedEnd,
+            totalBytes: knownTotal,
+            chunkBytes: 4 * 1024 * 1024,
+            maxSlices: 6,
+          });
+          const parts: Uint8Array[] = [probeBytes];
+          let activeUrl = usedUrl;
+          for (const sl of extraSlices) {
+            if (isStale(gen, signal)) return false;
+            const r = await fetchRangeWithMirrorFailover({
+              signature: cand.signature,
+              primaryUrl: activeUrl,
+              rangeHeader: sl.rangeHeader,
+              preferQueryRange: cand.usesQueryRange,
+              maxBytes: 8 * 1024 * 1024,
+              signal,
+            });
+            if (!r.resp.ok || !r.resp.bytes) break;
+            activeUrl = r.usedUrl;
+            parts.push(r.resp.bytes);
+          }
+          const total = parts.reduce((acc, p) => acc + p.byteLength, 0);
+          const merged = new Uint8Array(total);
+          let off = 0;
+          for (const p of parts) {
+            merged.set(p, off);
+            off += p.byteLength;
+          }
+          try {
+            await processFmp4Buffer(merged.buffer, gen, signal);
+            if (scannedRanges.length > 0) return true;
+          } catch (err) {
+            if (err instanceof FatalInferenceError) throw err;
+          }
+        }
+      }
+
+      // If no pure-audio stream succeeded, try deferred muxed audio+video candidate (if modest size)
+      if (deferredMuxedCandidate && !isStale(gen, signal)) {
+        const mux = deferredMuxedCandidate;
+        const parsedRange = mux.contentRange ? parseContentRangeHeader(mux.contentRange) : null;
+        const knownTotal = parsedRange?.total ?? (mux.totalBytes > 0 ? mux.totalBytes : null);
+        if (mux.isFullFile) {
+          const buf = mux.probeBytes.buffer.slice(
+            mux.probeBytes.byteOffset,
+            mux.probeBytes.byteOffset + mux.probeBytes.byteLength
+          ) as ArrayBuffer;
+          await processFmp4Buffer(buf, gen, signal);
+          if (scannedRanges.length > 0) return true;
+        } else if (knownTotal && knownTotal <= DIRECT_FETCH_MAX_BYTES) {
+          const extraSlices = planByteRangeExtrapolation({
+            lastObservedByteEnd: parsedRange?.end ?? mux.probeBytes.byteLength - 1,
+            totalBytes: knownTotal,
+            chunkBytes: 4 * 1024 * 1024,
+            maxSlices: 6,
+          });
+          const parts: Uint8Array[] = [mux.probeBytes];
+          let activeUrl = mux.activeMirrorUrl;
+          for (const sl of extraSlices) {
+            if (isStale(gen, signal)) return false;
+            const r = await fetchRangeWithMirrorFailover({
+              signature: mux.signature,
+              primaryUrl: activeUrl,
+              rangeHeader: sl.rangeHeader,
+              preferQueryRange: mux.preferQueryRange,
+              maxBytes: 8 * 1024 * 1024,
+              signal,
+            });
+            if (!r.resp.ok || !r.resp.bytes) break;
+            activeUrl = r.usedUrl;
+            parts.push(r.resp.bytes);
+          }
+          const total = parts.reduce((acc, p) => acc + p.byteLength, 0);
+          const merged = new Uint8Array(total);
+          let off = 0;
+          for (const p of parts) {
+            merged.set(p, off);
+            off += p.byteLength;
+          }
+          await processFmp4Buffer(merged.buffer, gen, signal);
+          if (scannedRanges.length > 0) return true;
+        }
+      }
+
+      return false;
+    } finally {
+      isPrefetchRunning = false;
+    }
+  }
+
+  /**
+   * Tier 2: Process audio fragments (fMP4 or WebM/Opus) passively captured from MSE
+   * `SourceBuffer.appendBuffer`. Splits non-contiguous seek islands into separate decode
+   * windows and prepends 1 left-overlap fragment for seamless codec/encoder boundary context.
+   */
+  async function flushMseCapturedFragments(gen: number, signal: AbortSignal): Promise<boolean> {
+    if (isPrefetchRunning || isMseFlushRunning || fatalErrorEncountered) {
+      if (isMseFlushRunning) mseFlushPending = true;
+      return false;
+    }
+    const track = sniffer.getPrimaryMseTrack();
+    if (!track || !track.initSegment || track.fragments.length === 0) return false;
+
+    const allFrags = track.fragments;
+    const freshIndices: number[] = [];
+    for (let i = 0; i < allFrags.length; i++) {
+      const bucket = Math.round(allFrags[i].startSec * 10);
+      if (!mseEncodedFragStarts.has(bucket)) {
+        freshIndices.push(i);
+      }
+    }
+    if (freshIndices.length === 0) return false;
+
+    // Group fresh fragments into contiguous time runs (gap <= 15s) so seeks never concatenate
+    // disjoint timestamps into a single decoder buffer.
+    const runs: Array<{ indices: number[]; padLeftIdx: number | null }> = [];
+    let curRun: number[] = [freshIndices[0]];
+    for (let k = 1; k < freshIndices.length; k++) {
+      const prevIdx = freshIndices[k - 1];
+      const nextIdx = freshIndices[k];
+      const gap = allFrags[nextIdx].startSec - allFrags[prevIdx].startSec;
+      if (gap <= 15.0 && nextIdx === prevIdx + 1) {
+        curRun.push(nextIdx);
+      } else {
+        const firstIdx = curRun[0];
+        const padLeftIdx =
+          firstIdx > 0 && allFrags[firstIdx].startSec - allFrags[firstIdx - 1].startSec <= 15.0
+            ? firstIdx - 1
+            : null;
+        runs.push({ indices: curRun, padLeftIdx });
+        curRun = [nextIdx];
+      }
+    }
+    {
+      const firstIdx = curRun[0];
+      const padLeftIdx =
+        firstIdx > 0 && allFrags[firstIdx].startSec - allFrags[firstIdx - 1].startSec <= 15.0
+          ? firstIdx - 1
+          : null;
+      runs.push({ indices: curRun, padLeftIdx });
+    }
+
+    isMseFlushRunning = true;
+    mseFlushPending = false;
+    currentMode = "mse";
+    let processedAny = false;
+    try {
+      for (const run of runs) {
+        if (isStale(gen, signal)) return false;
+
+        const selectedFrags: CapturedMseFragment[] = [];
+        if (run.padLeftIdx !== null) {
+          selectedFrags.push(allFrags[run.padLeftIdx]);
+        }
+        for (const idx of run.indices) {
+          selectedFrags.push(allFrags[idx]);
+        }
+
+        const coreStartSec = allFrags[run.indices[0]].startSec;
+        const assembled = assembleMseAudioWindow(track, selectedFrags);
+        if (!assembled) continue;
+
+        for (const idx of run.indices) {
+          mseEncodedFragStarts.add(Math.round(allFrags[idx].startSec * 10));
+        }
+
+        if (assembled.format === "webm") {
+          // For WebM, `assembleMseAudioWindow` already rebased Cluster timestamps to 0 and
+          // returned the true `decodeStartSec`. Encode directly (or in 60s chunks if huge).
+          if (selectedFrags.length <= 8) {
+            const ok = await encodeAndPredictSlice({
+              gen,
+              signal,
+              audioBase64: uint8ArrayToBase64(new Uint8Array(assembled.buffer)),
+              decodeStartSec: assembled.decodeStartSec,
+              keepStartSec: coreStartSec,
+              keepEndSec: null,
+              isFinalPass: false,
+              runHeadPredict: true,
+            });
+            if (!ok || isStale(gen, signal)) return false;
+          } else {
+            // Re-slice large MSE WebM run in ~60s windows using original timestamps
+            const chunkSize = 6;
+            for (let s = 0; s < run.indices.length; s += chunkSize) {
+              if (isStale(gen, signal)) return false;
+              const sliceStartIdx = run.indices[s];
+              const sliceEndIdx = run.indices[Math.min(run.indices.length - 1, s + chunkSize - 1)];
+              const padL = sliceStartIdx > 0 ? sliceStartIdx - 1 : sliceStartIdx;
+              const padR =
+                sliceEndIdx + 1 < allFrags.length &&
+                allFrags[sliceEndIdx + 1].startSec - allFrags[sliceEndIdx].startSec <= 15.0
+                  ? sliceEndIdx + 1
+                  : sliceEndIdx;
+              const subFrags = allFrags.slice(padL, padR + 1);
+              const subAssembled = assembleMseAudioWindow(track, subFrags);
+              if (!subAssembled) continue;
+              const hasMoreInRun = s + chunkSize < run.indices.length;
+              const keepEndSec = hasMoreInRun ? allFrags[run.indices[s + chunkSize]].startSec : null;
+              const ok = await encodeAndPredictSlice({
+                gen,
+                signal,
+                audioBase64: uint8ArrayToBase64(new Uint8Array(subAssembled.buffer)),
+                decodeStartSec: subAssembled.decodeStartSec,
+                keepStartSec: allFrags[sliceStartIdx].startSec,
+                keepEndSec,
+                isFinalPass: false,
+                runHeadPredict: true,
+              });
+              if (!ok || isStale(gen, signal)) return false;
+            }
+          }
+        } else {
+          await processFmp4Buffer(assembled.buffer, gen, signal, coreStartSec);
+        }
+        processedAny = true;
+      }
+
+      if (isStale(gen, signal)) return false;
+      const dur = getEffectiveDuration();
+      reportStatus({
+        phase: isFullMediaCovered(scannedRanges, dur) ? "ready" : "scanning_local",
+        progress: computeScanProgress(dur),
+        message: buildReadyMessage(dur, false),
+      });
+      return processedAny;
+    } catch (err) {
+      if (err instanceof FatalInferenceError) {
+        reportFatalInferenceError(err.message);
+        return false;
+      }
+      return false;
+    } finally {
+      isMseFlushRunning = false;
+      // If more MSE fragments arrived while this flush was encoding, schedule the next pass promptly
+      if (
+        mseFlushPending &&
+        !isStale(gen, signal) &&
+        !isPrefetchRunning &&
+        !fatalErrorEncountered &&
+        !isFullMediaCovered(scannedRanges, getEffectiveDuration())
+      ) {
+        mseFlushPending = false;
+        clearMseFlushTimer();
+        mseFlushTimer = window.setTimeout(() => {
+          mseFlushTimer = null;
+          void flushMseCapturedFragments(gen, signal).catch(() => undefined);
+        }, 600);
+      }
+    }
+  }
+
+  /**
+   * Tier 3: Non-destructive live `<video>`/`<audio>` PCM tap fallback.
+   * Only binds AudioContext once media is actively playing so paused videos are never muted
+   * by Chrome's suspended AudioContext autoplay policy.
+   */
+  async function startLiveCaptureFallback(
+    mediaEl: HTMLMediaElement,
+    gen: number,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (isStale(gen, signal) || fatalErrorEncountered) return;
+    stopLiveCapture();
+    currentMode = "live";
+
+    const activateLiveSession = async (): Promise<void> => {
+      if (isStale(gen, signal) || fatalErrorEncountered || isPrefetchRunning) return;
+      if (isFullMediaCovered(scannedRanges, getEffectiveDuration())) return;
+
+      reportStatus({
+        phase: "listening_live",
+        progress: computeScanProgress(getEffectiveDuration()),
+        message: "Live local audio capture active...",
+      });
+
+      const session = new LiveAudioCaptureSession(mediaEl, {
+        emitWindowSec: 12,
+        overlapSec: 2,
+        onPcmWindow: (win: LivePcmWindow) => {
+          if (isStale(gen, signal) || fatalErrorEncountered || isPrefetchRunning) return;
+          void encodeAndPredictSlice({
+            gen,
+            signal,
+            pcmFloat32Base64: float32ArrayToBase64(win.pcm16k),
+            pcmSampleRate: win.sampleRate,
+            decodeStartSec: win.startSec,
+            keepStartSec: win.startSec,
+            keepEndSec: win.endSec,
+            isFinalPass: false,
+          })
+            .then(() => {
+              if (isStale(gen, signal)) return;
+              const dur = getEffectiveDuration();
+              reportStatus({
+                phase: isFullMediaCovered(scannedRanges, dur) ? "ready" : "listening_live",
+                progress: computeScanProgress(dur),
+                message: `Live scanning (${computeScanProgress(dur)}%) · ${currentSegments.length} segments`,
+              });
+            })
+            .catch((err) => {
+              if (err instanceof FatalInferenceError) {
+                reportFatalInferenceError(err.message);
+              }
+            });
+        },
+      });
+
+      liveSession = session;
+      await session.start();
+    };
+
+    if (mediaEl.paused) {
+      reportStatus({
+        phase: "idle",
+        progress: computeScanProgress(getEffectiveDuration()),
+        message: "Waiting for playback or audio stream...",
+      });
+      const onPlaying = () => {
+        detachPendingPlayListener();
+        void activateLiveSession().catch(() => undefined);
+      };
+      pendingPlayListenerEl = mediaEl;
+      pendingPlayListenerFn = onPlaying;
+      mediaEl.addEventListener("playing", onPlaying, { once: true });
+      return;
+    }
+
+    await activateLiveSession();
+  }
+
+  /**
+   * Automatically upgrade to Tier 1 full-media prefetch when a new network audio URL is
+   * discovered after initial page load (e.g., lazy-loaded player or deferred playback).
+   */
+  function scheduleTier1Upgrade(genSnap: number, sigSnap: AbortSignal): void {
+    if (
+      !isEnabledForCurrentPage(currentSettings) ||
+      !currentSettings.speculativePrefetch ||
+      !currentMediaEl ||
+      !currentMedia ||
+      isPrefetchRunning ||
+      fatalErrorEncountered
+    ) {
+      return;
+    }
+    if (isFullMediaCovered(scannedRanges, getEffectiveDuration())) {
+      return;
+    }
+
+    clearUpgradePrefetchTimer();
+    upgradePrefetchTimer = window.setTimeout(() => {
+      upgradePrefetchTimer = null;
+      if (isStale(genSnap, sigSnap) || !currentMediaEl || isPrefetchRunning || fatalErrorEncountered) {
+        return;
+      }
+      if (isFullMediaCovered(scannedRanges, getEffectiveDuration())) return;
+
+      stopLiveCapture();
+      void trySpeculativePrefetch(currentMediaEl, genSnap, sigSnap)
+        .then((ok) => {
+          if (isStale(genSnap, sigSnap)) return;
+          const dur = getEffectiveDuration();
+          if (ok && isFullMediaCovered(scannedRanges, dur)) {
+            reportStatus({
+              phase: "ready",
+              progress: 100,
+              message: buildReadyMessage(dur, false),
+            });
+          } else if (ok) {
+            reportStatus({
+              phase: "ready",
+              progress: computeScanProgress(dur),
+              message: buildReadyMessage(dur, false),
+            });
+          }
+        })
+        .catch((err) => {
+          if (isStale(genSnap, sigSnap)) return;
+          if (err instanceof FatalInferenceError) {
+            reportFatalInferenceError(err.message);
+          }
+        });
+    }, 350);
+  }
+
+  async function repredictFromMemory(expectedGen: number): Promise<void> {
+    if (!currentMedia || !filledMask) return;
+    const islands = findAllContiguousIslands(filledMask);
+    if (islands.length === 0) return;
+
+    const duration = getEffectiveDuration();
+    let updatedSegments = [...currentSegments];
+    let addedMs = 0;
+
+    for (const island of islands) {
+      if (expectedGen !== generation) return;
+      const predResp = await sendRuntimeMessage<PredictSponsorHeadResponse>({
+        type: "PREDICT_SPONSOR_HEAD",
+        mediaKey: currentMediaKey,
+        islandStartSec: island.start,
+        islandEndSec: island.end,
+        totalDuration: duration,
+        sponsorThreshold: currentSettings.sponsorThreshold,
+        otherThreshold: currentSettings.otherThreshold,
+        backendPreference: currentSettings.inferenceBackend,
+      });
+      if (expectedGen !== generation || !predResp?.ok) continue;
+      addedMs += predResp.elapsedMs ?? 0;
+      const outside = updatedSegments.filter((seg) => {
+        const mid = (seg.start + seg.end) / 2;
+        return mid < island.start - 0.5 || mid > island.end + 0.5;
+      });
+      updatedSegments = mergeDiscoveredSegments(outside, predResp.segments ?? []);
+    }
+
+    if (expectedGen !== generation) return;
+    currentSegments = updatedSegments;
+    skipController.setSegments(currentSegments, duration, scannedRanges);
+    await sendRuntimeMessage({
+      type: "SAVE_LOCAL_SCAN_RESULT",
+      media: { ...currentMedia, duration },
+      segments: currentSegments,
+      scannedRanges,
+      addedElapsedMs: addedMs,
+      addedAudioSec: 0,
+      isFirstScanForVideo: false,
+    });
+    reportStatus({
+      phase: "ready",
+      progress: computeScanProgress(duration),
+      message: buildReadyMessage(duration, false),
+    });
+  }
+
+  function waitForSpaMediaSwap(
+    prevEl: HTMLMediaElement,
+    prevSrc: string,
+    prevDur: number,
+    prevMseSeq: number,
+    prevTrackSigs: ReadonlySet<string>,
+    timeoutMs: number,
+    signal: AbortSignal
+  ): Promise<{ mediaEl: HTMLMediaElement; swapped: boolean }> {
+    const hasDurationSwapped = (el: HTMLMediaElement): boolean => {
+      const d = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+      return prevDur > 0 && d > 0 && Math.abs(d - prevDur) > 2.0;
+    };
+    const hasNewStreamOrSource = (): boolean => {
+      if (mseSourceCreatedSeq !== prevMseSeq) return true;
+      for (const sig of sniffer.getObservedTrackSignatures()) {
+        if (!prevTrackSigs.has(sig)) return true;
+      }
+      return false;
+    };
+
+    if (signal.aborted || (!prevSrc && prevDur <= 0)) {
+      return Promise.resolve({ mediaEl: prevEl, swapped: false });
+    }
+    const curSrc = prevEl.currentSrc || prevEl.src || "";
+    if (
+      !prevEl.isConnected ||
+      (prevSrc && curSrc && curSrc !== prevSrc) ||
+      hasDurationSwapped(prevEl) ||
+      hasNewStreamOrSource()
+    ) {
+      return Promise.resolve({
+        mediaEl: findPrimaryMediaElement(document) ?? prevEl,
+        swapped: true,
+      });
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (swapped: boolean) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        window.clearInterval(poll);
+        signal.removeEventListener("abort", onAbort);
+        prevEl.removeEventListener("emptied", onMediaReset);
+        prevEl.removeEventListener("loadstart", onMediaReset);
+        prevEl.removeEventListener("loadedmetadata", onMetaReady);
+        prevEl.removeEventListener("durationchange", onMetaReady);
+        resolve({ mediaEl: findPrimaryMediaElement(document) ?? prevEl, swapped });
+      };
+      const onAbort = () => finish(false);
+      const onMediaReset = () => {
+        const nextSrc = prevEl.currentSrc || prevEl.src || "";
+        if (
+          !prevEl.isConnected ||
+          (prevSrc && nextSrc && nextSrc !== prevSrc) ||
+          hasDurationSwapped(prevEl) ||
+          hasNewStreamOrSource()
+        ) {
+          finish(true);
+        }
+      };
+      const onMetaReady = () => {
+        const nextSrc = prevEl.currentSrc || prevEl.src || "";
+        if (
+          !prevEl.isConnected ||
+          (prevSrc && nextSrc !== prevSrc) ||
+          hasDurationSwapped(prevEl) ||
+          hasNewStreamOrSource()
+        ) {
+          finish(true);
+        }
+      };
+      const poll = window.setInterval(() => {
+        if (hasNewStreamOrSource()) {
+          finish(true);
+          return;
+        }
+        const active = findPrimaryMediaElement(document);
+        if (active && active !== prevEl) {
+          finish(true);
+          return;
+        }
+        const target = active ?? prevEl;
+        const nextSrc = target.currentSrc || target.src || "";
+        if ((prevSrc && nextSrc && nextSrc !== prevSrc) || hasDurationSwapped(target)) {
+          finish(true);
+        }
+      }, 100);
+      const timer = window.setTimeout(() => finish(false), timeoutMs);
+      signal.addEventListener("abort", onAbort, { once: true });
+      prevEl.addEventListener("emptied", onMediaReset);
+      prevEl.addEventListener("loadstart", onMediaReset);
+      prevEl.addEventListener("loadedmetadata", onMetaReady);
+      prevEl.addEventListener("durationchange", onMetaReady);
+    });
+  }
+
+  async function analyzeCurrentMedia(options?: {
+    forceRefresh?: boolean;
+    afterSpaNavigation?: boolean;
+  }): Promise<void> {
+    const forceRefresh = Boolean(options?.forceRefresh);
+    const afterSpaNavigation = Boolean(options?.afterSpaNavigation);
+    const initialMediaEl = findPrimaryMediaElement(document);
+    if (!initialMediaEl) return;
+
+    if (isPlatformAdBreakActive(initialMediaEl)) {
+      wasAdBreakActive = true;
+      skipController.setAdSuspended(true);
+      reportStatus({
+        phase: "detecting_media",
+        message: "Waiting for ad break to finish...",
+        segments: [],
+        scannedRanges: [],
+      });
+      return;
+    }
+
+    const { gen, signal } = cancelActiveRun();
+
+    try {
+      const settings = await loadSettings();
+      if (isStale(gen, signal)) return;
+      settingsLoaded = true;
+      currentSettings = settings;
+      skipController.setSettings(toEffectiveSettings(settings));
+
+      if (!isEnabledForCurrentPage(settings)) {
+        reportStatus({
+          phase: "disabled",
+          message: getDisabledReason(settings),
+          segments: [],
+          scannedRanges: [],
+        });
+        return;
+      }
+
+      // After an SPA history transition, wait for the player to actually swap out the previous
+      // video's MediaSource/src before clearing old tracks or reading duration.
+      // Only discard previous tracks if the media actually swapped (never on URL-cleanup replaceState!).
+      let mediaEl = initialMediaEl;
+      if (afterSpaNavigation && (staleSpaVideoSrc || staleSpaDuration > 0)) {
+        reportStatus({
+          phase: "detecting_media",
+          message: "Waiting for next media...",
+          segments: [],
+          scannedRanges: [],
+        });
+        const swapRes = await waitForSpaMediaSwap(
+          initialMediaEl,
+          staleSpaVideoSrc,
+          staleSpaDuration,
+          staleSpaMseSourceSeq,
+          pendingSpaPrevTracks,
+          4500,
+          signal
+        );
+        if (isStale(gen, signal)) return;
+        mediaEl = swapRes.mediaEl;
+        staleSpaVideoSrc = "";
+        staleSpaDuration = 0;
+
+        if (swapRes.swapped) {
+          if (pendingSpaPrevTracks.size > 0) {
+            staleSpaTrackSignatures = new Set(pendingSpaPrevTracks);
+            staleSpaFilterUntilMs = Date.now() + 4000;
+            sniffer.removeTrackSignatures(staleSpaTrackSignatures);
+          }
+          // Only remove old MSE SourceBuffers so newly created video's init segment is preserved
+          if (pendingSpaPrevMseIds.size > 0) {
+            sniffer.removeMseTracks(pendingSpaPrevMseIds);
+          } else {
+            sniffer.clearMseTracks();
+          }
+        }
+        pendingSpaPrevTracks.clear();
+        pendingSpaPrevMseIds.clear();
+      }
+
+      if (isPlatformAdBreakActive(mediaEl)) {
+        wasAdBreakActive = true;
+        skipController.setAdSuspended(true);
+        reportStatus({
+          phase: "detecting_media",
+          message: "Waiting for ad break to finish...",
+          segments: [],
+          scannedRanges: [],
+        });
+        return;
+      }
+
+      // Wait briefly for metadata so duration & canonical mediaKey stabilize before cache lookup
+      await waitForMediaMetadata(mediaEl, 2500, signal);
+      if (isStale(gen, signal)) return;
+
+      if (staleSpaTrackSignatures.size > 0 && Date.now() <= staleSpaFilterUntilMs) {
+        sniffer.removeTrackSignatures(staleSpaTrackSignatures);
+      }
+
+      const dur = Number.isFinite(mediaEl.duration) && mediaEl.duration > 0 ? mediaEl.duration : 0;
+      const sourceUrl = mediaEl.currentSrc || mediaEl.src || undefined;
+      const mediaKey = buildGenericMediaKey(window.location.href, sourceUrl, dur);
+      const pageBase = buildCanonicalPageBase(window.location.href);
+      const isDurationRefinement =
+        !forceRefresh &&
+        pageBase === currentPageBase &&
+        currentMediaKey === pageBase &&
+        mediaKey.startsWith(`${pageBase}#d=`) &&
+        scannedRanges.length > 0;
+      const isNew = mediaKey !== currentMediaKey && !isDurationRefinement;
+
+      if (isNew) {
+        resetMediaState();
+      }
+
+      currentMediaEl = mediaEl;
+      currentMediaKey = mediaKey;
+      currentPageBase = pageBase;
+      currentMediaDuration = dur;
+      latestPlaybackTime = Number.isFinite(mediaEl.currentTime) ? mediaEl.currentTime : 0;
+      currentMedia = {
+        mediaKey,
+        pageUrl: window.location.href,
+        sourceUrl,
+        hostname: window.location.hostname,
+        title: getCleanPageTitle(),
+        duration: dur,
+      };
+      skipController.setMedia(mediaEl, mediaKey);
+      skipController.setPlaybackMonitor((time) => {
+        latestPlaybackTime = time;
+      });
+
+      if (forceRefresh) {
+        await sendRuntimeMessage({ type: "CLEAR_VIDEO_CACHE", mediaKey });
+        await sendRuntimeMessage({ type: "CLEAR_OFFSCREEN_VIDEO_CACHE", mediaKey });
+        if (isStale(gen, signal)) return;
+        resetMediaState();
+        skipController.setSegments([], dur, []);
+      } else {
+        const cached = await sendRuntimeMessage<GetCachedSegmentsResponse>({
+          type: "GET_CACHED_SEGMENTS",
+          mediaKey,
+        });
+        if (isStale(gen, signal)) return;
+
+        if (cached?.ok && Array.isArray(cached.segments)) {
+          const clampDur = dur > 0 ? dur : Infinity;
+          currentSegments = cached.segments;
+          scannedRanges = mergeTimeRanges(cached.scannedRanges ?? [], clampDur);
+          videoElapsedMs = cached.videoElapsedMs ?? 0;
+          fromCache = true;
+          hasRecordedFirstScan = scannedRanges.length > 0;
+          currentMode = "cache";
+          skipController.setSegments(currentSegments, dur, scannedRanges);
+
+          if (isFullMediaCovered(scannedRanges, dur)) {
+            reportStatus({
+              phase: "ready",
+              progress: 100,
+              fromCache: true,
+              message: buildReadyMessage(dur, true),
+            });
+            return;
+          }
+        }
+      }
+
+      if (!settings.autoAnalyzeOnOpen && !forceRefresh) {
+        reportStatus({
+          phase: "idle",
+          message: "Ready to scan (click Re-scan in popup)",
+        });
+        return;
+      }
+
+      const modelInfo = await sendRuntimeMessage<GetModelInfoResponse>({ type: "GET_MODEL_INFO" });
+      if (isStale(gen, signal)) return;
+      if (modelInfo?.activeBackend && modelInfo.activeBackend !== "unknown") {
+        activeBackend = modelInfo.activeBackend;
+      }
+      if (!modelInfo?.ok || !modelInfo.encoderLoaded || !modelInfo.headLoaded) {
+        reportStatus({
+          phase: "loading_model",
+          message: "Loading local ONNX model...",
+        });
+      }
+
+      fromCache = false;
+
+      // Wait briefly for initial media network requests or MSE audio init chunks on blob: MSE players
+      const hasDirectHttpSrc = Boolean(
+        sourceUrl && (sourceUrl.startsWith("http://") || sourceUrl.startsWith("https://"))
+      );
+      if (!hasDirectHttpSrc && sniffer.getRankedAudioCandidates().length === 0) {
+        reportStatus({
+          phase: "detecting_media",
+          message: "Waiting for audio stream...",
+        });
+        await waitForStreamSignal(4500, signal);
+        if (isStale(gen, signal)) return;
+      }
+
+      // Brief grace window (350ms) so both audio+video requests & MSE init chunk arrive together,
+      // letting MSE size correlation identify the audio stream on the very first probe.
+      if (!hasDirectHttpSrc && sniffer.getRankedAudioCandidates().length > 0) {
+        const topCand = sniffer.getRankedAudioCandidates()[0];
+        if (topCand.verdict === "unknown" && topCand.mseSizeMatches === 0 && topCand.score < 400) {
+          await sleepAbortable(350, signal);
+          if (isStale(gen, signal)) return;
+        }
+      }
+
+      // Tier 1: Speculative prefetch / direct audio stream
+      const prefetched = await trySpeculativePrefetch(mediaEl, gen, signal);
+      if (isStale(gen, signal)) return;
+
+      const latestDur = getEffectiveDuration();
+      if (prefetched && isFullMediaCovered(scannedRanges, latestDur)) {
+        reportStatus({
+          phase: "ready",
+          progress: 100,
+          message: buildReadyMessage(latestDur, false),
+        });
+        return;
+      }
+
+      // Tier 2: Flush any passively captured MSE audio fragments
+      const flushedMse = await flushMseCapturedFragments(gen, signal);
+      if (isStale(gen, signal) || fatalErrorEncountered) return;
+
+      if (flushedMse && isFullMediaCovered(scannedRanges, getEffectiveDuration())) {
+        reportStatus({
+          phase: "ready",
+          progress: 100,
+          message: buildReadyMessage(getEffectiveDuration(), false),
+        });
+        return;
+      }
+
+      // If MSE track is actively receiving fragments (or Tier 1 scanned partially), stay in
+      // MSE/prefetch mode and let incremental flushes / Tier 1 upgrades complete without
+      // attaching a Web Audio graph to the media element.
+      const mseTrack = sniffer.getPrimaryMseTrack();
+      if (prefetched || flushedMse || (mseTrack && (mseTrack.initSegment || mseTrack.fragments.length > 0))) {
+        const durNow = getEffectiveDuration();
+        reportStatus({
+          phase: "scanning_local",
+          progress: computeScanProgress(durNow),
+          message: buildReadyMessage(durNow, false),
+        });
+        return;
+      }
+
+      // Tier 3: Live non-destructive AudioContext capture fallback (only when Tier 1 & 2 unavailable)
+      await startLiveCaptureFallback(mediaEl, gen, signal);
+    } catch (err) {
+      if (isStale(gen, signal)) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (err instanceof FatalInferenceError || isFatalModelErrorMessage(msg)) {
+        reportFatalInferenceError(msg);
+        return;
+      }
+      reportStatus({
+        phase: "error",
+        message: "Local scan failed",
+        error: msg,
+      });
+    }
+  }
+
+  // Listen for MAIN-world generic media hook messages
+  window.addEventListener("message", (event: MessageEvent) => {
+    if (event.source !== window || !event.data || typeof event.data !== "object") return;
+    const data = event.data as Record<string, unknown>;
+    if (data.channel !== MEDIA_HOOK_CHANNEL) return;
+
+    if (data.kind === "URL_CHANGED") {
+      const method = data.method === "replaceState" ? "replaceState" : "pushState";
+      window.setTimeout(() => checkMediaPresence(method), 150);
+      return;
+    }
+
+    if (data.kind === "MSE_AUDIO_SOURCE_CREATED") {
+      mseSourceCreatedSeq += 1;
+      return;
+    }
+
+    if (data.kind === "NETWORK_AUDIO_URL" && typeof data.url === "string") {
+      if (settingsLoaded && !isEnabledForCurrentPage(currentSettings)) {
+        return;
+      }
+      // Avoid polluting sniffer with short pre-roll ad audio streams
+      if (isPlatformAdBreakActive(currentMediaEl ?? findPrimaryMediaElement(document))) {
+        return;
+      }
+      const rec = sniffer.recordNetworkAudio({
+        url: data.url,
+        contentType: String(data.contentType ?? ""),
+        requestRange: String(data.requestRange ?? ""),
+        contentRange: String(data.contentRange ?? ""),
+        contentLength: Number(data.contentLength ?? 0),
+        acceptRanges: String(data.acceptRanges ?? ""),
+        status: Number(data.status ?? 0),
+        observedAt: Number(data.timestamp ?? Date.now()),
+      });
+      if (Date.now() <= staleSpaFilterUntilMs && staleSpaTrackSignatures.has(rec.signature)) {
+        sniffer.removeTrackSignatures(staleSpaTrackSignatures);
+        return;
+      }
+      notifyStreamArrival();
+
+      // If we previously fell back to MSE/Live/Idle because no audio URL had arrived yet,
+      // automatically upgrade to Tier 1 full-media prefetch as soon as a new stream arrives!
+      if (
+        (rec.isNewGroup || rec.isNewMirror) &&
+        currentMedia &&
+        activeAbortController &&
+        !isPrefetchRunning &&
+        !fatalErrorEncountered &&
+        currentSettings.autoAnalyzeOnOpen &&
+        !isFullMediaCovered(scannedRanges, getEffectiveDuration())
+      ) {
+        scheduleTier1Upgrade(generation, activeAbortController.signal);
+      }
+    } else if (
+      data.kind === "MSE_AUDIO_CHUNK" &&
+      data.buffer instanceof ArrayBuffer &&
+      typeof data.sourceBufferId === "number"
+    ) {
+      if (settingsLoaded && !isEnabledForCurrentPage(currentSettings)) {
+        return;
+      }
+      if (isPlatformAdBreakActive(currentMediaEl ?? findPrimaryMediaElement(document))) {
+        return;
+      }
+      const res = sniffer.recordMseChunk(
+        data.sourceBufferId,
+        String(data.mimeType ?? "audio/mp4"),
+        new Uint8Array(data.buffer)
+      );
+      if (res.hasInit || res.addedFragments > 0) {
+        notifyStreamArrival();
+      }
+      if (
+        res.addedFragments > 0 &&
+        currentMedia &&
+        activeAbortController &&
+        !isPrefetchRunning &&
+        !fatalErrorEncountered &&
+        !isFullMediaCovered(scannedRanges, getEffectiveDuration())
+      ) {
+        if (isMseFlushRunning) {
+          mseFlushPending = true;
+        } else {
+          clearMseFlushTimer();
+          const genSnap = generation;
+          const sigSnap = activeAbortController.signal;
+          mseFlushTimer = window.setTimeout(() => {
+            mseFlushTimer = null;
+            void flushMseCapturedFragments(genSnap, sigSnap).catch(() => undefined);
+          }, 900);
+        }
+      }
+    }
+  });
+
+  // Listen for Popup / Background commands
+  chrome.runtime.onMessage.addListener(
+    (message: TriggerContentActionRequest, _sender, sendResponse) => {
+      if (!message || typeof message !== "object" || !("type" in message)) return false;
+
+      switch (message.type) {
+        case "TRIGGER_REANALYZE":
+          void analyzeCurrentMedia({ forceRefresh: message.forceRefresh ?? true });
+          sendResponse({ ok: true });
+          return false;
+
+        case "SEEK_TO_TIME":
+          if (typeof message.time === "number" && Number.isFinite(message.time)) {
+            skipController.seekTo(message.time);
+          }
+          sendResponse({ ok: true });
+          return false;
+
+        case "SETTINGS_UPDATED":
+          void (async () => {
+            const prevEffectiveEnabled = isEnabledForCurrentPage(currentSettings);
+            const prevSponsorTh = currentSettings.sponsorThreshold;
+            const prevOtherTh = currentSettings.otherThreshold;
+            const next = message.settings ?? (await loadSettings());
+            settingsLoaded = true;
+            currentSettings = next;
+            const nextEffectiveEnabled = isEnabledForCurrentPage(next);
+            skipController.setSettings(toEffectiveSettings(next));
+
+            if (!nextEffectiveEnabled) {
+              cancelActiveRun();
+              reportStatus({
+                phase: "disabled",
+                message: getDisabledReason(next),
+              });
+            } else if (!prevEffectiveEnabled && (currentPhase === "disabled" || !currentMediaKey)) {
+              void analyzeCurrentMedia({ forceRefresh: false });
+            } else if (
+              !isPrefetchRunning &&
+              !isMseFlushRunning &&
+              (prevSponsorTh !== next.sponsorThreshold || prevOtherTh !== next.otherThreshold) &&
+              filledMask
+            ) {
+              void repredictFromMemory(generation).catch(() => undefined);
+            }
+            sendResponse({ ok: true });
+          })();
+          return true;
+
+        default:
+          return false;
+      }
+    }
+  );
+
+  // Generic SPA navigation + media element discovery loop
+  const checkMediaPresence = (navTrigger?: "pushState" | "replaceState"): void => {
+    if (settingsLoaded && !isEnabledForCurrentPage(currentSettings)) {
+      return;
+    }
+    const nextPageBase = buildCanonicalPageBase(window.location.href);
+    const nextPathname = window.location.pathname;
+    const rawPageChanged = nextPageBase !== currentPageBase;
+    const primary = findPrimaryMediaElement(document);
+
+    // If the site called `history.replaceState` on the SAME pathname (e.g. stripping `?p=1` or
+    // normalizing query parameters) while the exact same `<video>` element and `currentSrc`
+    // remain active, treat it as URL canonicalization — NEVER cancel or wipe the active scan!
+    let pageChanged = rawPageChanged;
+    if (
+      rawPageChanged &&
+      navTrigger === "replaceState" &&
+      nextPathname === currentPathname &&
+      primary &&
+      primary === currentMediaEl &&
+      currentMediaKey
+    ) {
+      const curSrc = primary.currentSrc || primary.src || "";
+      if (curSrc && curSrc === (currentMedia?.sourceUrl ?? "")) {
+        currentPageBase = nextPageBase;
+        pageChanged = false;
+      }
+    }
+
+    if (pageChanged) {
+      currentPageBase = nextPageBase;
+      currentPathname = nextPathname;
+      // Snapshot the departing video's media src & track signatures WITHOUT wiping `sniffer` yet;
+      // they are only discarded once `waitForSpaMediaSwap` confirms the media actually swapped!
+      pendingSpaPrevTracks = new Set(sniffer.getObservedTrackSignatures());
+      pendingSpaPrevMseIds = new Set(sniffer.getObservedMseTrackIds());
+      staleSpaMseSourceSeq = mseSourceCreatedSeq;
+      staleSpaVideoSrc = currentMediaEl ? currentMediaEl.currentSrc || currentMediaEl.src || "" : "";
+      staleSpaDuration = currentMediaDuration;
+    }
+
+    if (!primary) {
+      if (pageChanged && currentMediaKey) {
+        cancelActiveRun();
+        sniffer.reset();
+        resetMediaState();
+        currentMedia = null;
+        currentMediaEl = null;
+        currentMediaKey = "";
+        currentMediaDuration = 0;
+        wasAdBreakActive = false;
+        skipController.setAdSuspended(false);
+        skipController.resetForNavigation();
+      }
+      return;
+    }
+
+    // Platform ad-break protection (e.g. YouTube pre-roll / mid-roll ads sharing `<video>`):
+    // suspend skipping & overlays while an ad plays, and never wipe main video state because
+    // of the ad's short duration.
+    const adActiveNow = isPlatformAdBreakActive(primary);
+    if (adActiveNow) {
+      if (!wasAdBreakActive) {
+        wasAdBreakActive = true;
+        skipController.setAdSuspended(true);
+      }
+      return;
+    }
+    if (wasAdBreakActive) {
+      wasAdBreakActive = false;
+      skipController.setAdSuspended(false);
+      if (!currentMediaKey) {
+        sniffer.clearMseTracks();
+        void analyzeCurrentMedia({ forceRefresh: false });
+        return;
+      }
+    }
+
+    const dur = Number.isFinite(primary.duration) && primary.duration > 0 ? primary.duration : 0;
+    const src = primary.currentSrc || primary.src || undefined;
+
+    // Wait for player to bind a media source or metadata before launching initial scan
+    if (!currentMediaKey && !src && dur <= 0 && primary.readyState === 0) {
+      return;
+    }
+
+    if (pageChanged || !currentMediaKey) {
+      void analyzeCurrentMedia({ forceRefresh: false, afterSpaNavigation: pageChanged });
+      return;
+    }
+
+    const directSrcChanged =
+      Boolean(src && !src.startsWith("blob:") && !src.startsWith("data:")) &&
+      src !== currentMedia?.sourceUrl;
+    const majorDurationChange =
+      dur > 5 && currentMediaDuration > 5 && Math.abs(dur - currentMediaDuration) > 3.5;
+
+    // If the player re-mounted its <video> element on the exact same page/video (common during
+    // framework hydration or fullscreen transitions), seamlessly re-attach without wiping scan state!
+    if (primary !== currentMediaEl) {
+      if (directSrcChanged || majorDurationChange) {
+        sniffer.reset();
+        void analyzeCurrentMedia({ forceRefresh: false });
+        return;
+      }
+      currentMediaEl = primary;
+      if (dur > 0 && currentMediaDuration === 0) {
+        currentMediaDuration = dur;
+        if (currentMedia) currentMedia = { ...currentMedia, duration: dur };
+      }
+      skipController.setMedia(primary, currentMediaKey);
+      skipController.setSegments(currentSegments, getEffectiveDuration(), scannedRanges);
+      return;
+    }
+
+    // Same <video> element on the same canonical page URL:
+    // Ignore minor duration refinements (e.g. 0 -> actual or ±3.5s DASH manifest jitter)
+    // so an active scan is never aborted mid-flight.
+    if (dur > 0 && currentMediaDuration === 0) {
+      currentMediaDuration = dur;
+      if (currentMedia) {
+        currentMedia = { ...currentMedia, duration: dur };
+      }
+      return;
+    }
+
+    if (directSrcChanged || majorDurationChange) {
+      sniffer.reset();
+      void analyzeCurrentMedia({ forceRefresh: false });
+    }
+  };
+
+  window.addEventListener("popstate", () => window.setTimeout(() => checkMediaPresence("pushState"), 200));
+  window.addEventListener("hashchange", () => window.setTimeout(() => checkMediaPresence("pushState"), 200));
+
+  const start = (): void => {
+    void loadSettings()
+      .then((settings) => {
+        settingsLoaded = true;
+        currentSettings = settings;
+        skipController.setSettings(toEffectiveSettings(settings));
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        checkMediaPresence();
+        if (mediaPollTimer === null) {
+          mediaPollTimer = window.setInterval(() => checkMediaPresence(), 1000);
+        }
+      });
+  };
+
+  window.addEventListener("beforeunload", () => {
+    if (mediaPollTimer !== null) {
+      window.clearInterval(mediaPollTimer);
+    }
+    stopLiveCapture();
+    skipController.destroy();
+  });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start, { once: true });
+  } else {
+    start();
+  }
+}
+
+bootstrap();

@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SponsorSkipperNet</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="app">
+      <!-- Compact Header -->
+      <header class="header">
+        <div class="brand">
+          <img class="brand-icon" src="icons/icon32.png" alt="SponsorSkipperNet" width="24" height="24" />
+          <h1 class="brand-title">SponsorSkipperNet</h1>
+        </div>
+        <label class="switch" title="Enable or pause SponsorSkipperNet globally">
+          <input type="checkbox" id="master-enabled" checked />
+          <span class="switch-track">
+            <span class="switch-thumb"></span>
+          </span>
+        </label>
+      </header>
+
+      <!-- Underline Tabs -->
+      <nav class="tabs" role="tablist">
+        <button
+          type="button"
+          class="tab-btn active"
+          role="tab"
+          id="tab-btn-video"
+          data-tab="tab-video"
+          aria-selected="true"
+        >
+          Current Media
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          role="tab"
+          id="tab-btn-settings"
+          data-tab="tab-settings"
+          aria-selected="false"
+        >
+          Settings
+        </button>
+      </nav>
+
+      <!-- Tab 1: Current Media -->
+      <main id="tab-video" class="tab-panel active" role="tabpanel">
+        <!-- Disabled-by-default Site Gate -->
+        <section id="site-disabled-card" class="site-disabled-card hidden">
+          <div class="site-disabled-header">
+            <span class="site-disabled-badge" id="site-disabled-badge">Disabled by default</span>
+            <span class="site-disabled-host" id="site-disabled-host">—</span>
+          </div>
+          <p class="site-disabled-desc" id="site-disabled-desc">
+            SponsorSkipperNet is enabled by default only on <strong>youtube.com</strong>.
+            Other websites are disabled until you opt in.
+          </p>
+          <div id="site-disabled-reason" class="site-policy-reason hidden"></div>
+          <button type="button" class="btn btn-primary site-enable-btn" id="btn-enable-site">
+            Enable on this site
+          </button>
+        </section>
+
+        <!-- Custom Opted-in Site Bar -->
+        <section id="custom-site-bar" class="custom-site-bar hidden">
+          <div class="custom-site-info">
+            <span class="custom-site-host" id="custom-site-host">—</span>
+            <span class="untested-pill" title="Untested website — enabled manually">Untested</span>
+          </div>
+          <button type="button" class="btn btn-surface btn-xs" id="btn-disable-site">
+            Disable
+          </button>
+        </section>
+
+        <!-- No Media State -->
+        <section id="video-empty-state" class="empty-state">
+          <p id="video-empty-title" class="empty-title">No video or audio detected</p>
+          <p id="video-empty-desc" class="empty-desc">
+            Open any page with a video or audio player.
+          </p>
+        </section>
+
+        <!-- Active Media Content -->
+        <div id="video-content" class="video-content hidden">
+          <section class="video-card">
+            <div class="video-title" id="video-title">—</div>
+            <div class="video-meta-row">
+              <span class="video-ids" id="video-ids">—</span>
+              <div class="pill-group">
+                <span class="mode-pill hidden" id="mode-pill">Prefetch</span>
+                <span class="backend-pill hidden" id="backend-pill">WebGPU</span>
+              </div>
+            </div>
+
+            <div class="status-strip">
+              <div class="status-line" id="status-line">
+                <span class="status-label" id="status-badge">Idle</span>
+                <span class="status-msg" id="status-message">Waiting for local scan</span>
+              </div>
+
+              <div class="progress-wrap hidden" id="progress-wrap">
+                <div class="progress-track">
+                  <div class="progress-fill" id="progress-fill"></div>
+                </div>
+                <span class="progress-pct" id="progress-pct">0%</span>
+              </div>
+
+              <div class="video-metrics-line hidden" id="video-metrics-line"></div>
+              <div class="error-box hidden" id="error-box"></div>
+            </div>
+          </section>
+
+          <div class="action-bar">
+            <button type="button" class="btn btn-primary" id="btn-reanalyze">
+              Re-scan
+            </button>
+          </div>
+
+          <section class="segments-box">
+            <div class="segments-header">
+              <span class="segments-title" id="segments-count">Detected Segments (0)</span>
+              <span class="segments-saved hidden" id="segments-saved"></span>
+            </div>
+
+            <div id="segments-list" class="segments-list"></div>
+
+            <div id="segments-empty" class="segments-empty hidden">
+              No skippable segments detected
+            </div>
+          </section>
+        </div>
+
+        <!-- Compact 3-Column Local Stats Bar -->
+        <section class="usage-stats-box" id="usage-stats-box" aria-label="Statistics">
+          <div class="usage-stats-header">
+            <span class="usage-stats-title">Stats</span>
+            <span class="usage-stats-counts" id="stats-subtitle">0 scanned · 0ms</span>
+          </div>
+          <div class="usage-stats-grid">
+            <div class="usage-metric" id="stat-scanned-cell" title="Total audio analyzed">
+              <span class="usage-metric-val is-primary" id="stat-scanned">0s</span>
+              <span class="usage-metric-label">Scanned</span>
+            </div>
+            <div class="usage-metric" id="stat-segments-cell" title="Total segments detected">
+              <span class="usage-metric-val is-accent" id="stat-segments">0</span>
+              <span class="usage-metric-label">Segments</span>
+            </div>
+            <div class="usage-metric" id="stat-saved-cell" title="Total playback time skipped">
+              <span class="usage-metric-val is-success" id="stat-saved">0s</span>
+              <span class="usage-metric-label">Time Saved</span>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Tab 2: Settings -->
+      <main id="tab-settings" class="tab-panel" role="tabpanel">
+        <div class="settings-scroll">
+          <!-- Section 1: Inference Backend -->
+          <section class="settings-section">
+            <h2 class="section-heading">Inference Backend</h2>
+
+            <div class="field">
+              <select id="setting-inference-backend" class="select">
+                <option value="auto">Auto (Prefer WebGPU)</option>
+                <option value="webgpu">WebGPU Only</option>
+                <option value="wasm">CPU WASM Only</option>
+              </select>
+              <div class="live-indicator" id="live-backend-status">
+                Checking...
+              </div>
+            </div>
+          </section>
+
+          <!-- Section 2: Thresholds -->
+          <section class="settings-section">
+            <h2 class="section-heading">Thresholds</h2>
+
+            <div class="field slider-field">
+              <div class="slider-header">
+                <label class="field-label" for="setting-sponsor-threshold">Sponsor</label>
+                <span class="mono-value" id="sponsor-threshold-val">0.85</span>
+              </div>
+              <input
+                type="range"
+                id="setting-sponsor-threshold"
+                class="range"
+                min="0.50"
+                max="0.96"
+                step="0.01"
+                value="0.85"
+              />
+              <div class="chip-row" id="threshold-presets">
+                <button type="button" class="preset-chip" data-threshold="0.80">
+                  High Recall (0.80)
+                </button>
+                <button type="button" class="preset-chip" data-threshold="0.85">
+                  Recommended (0.85)
+                </button>
+                <button type="button" class="preset-chip" data-threshold="0.90">
+                  Strict (0.90)
+                </button>
+              </div>
+            </div>
+
+            <div class="field slider-field">
+              <div class="slider-header">
+                <label class="field-label" for="setting-other-threshold">Other Categories</label>
+                <span class="mono-value" id="other-threshold-val">0.65</span>
+              </div>
+              <input
+                type="range"
+                id="setting-other-threshold"
+                class="range"
+                min="0.40"
+                max="0.95"
+                step="0.01"
+                value="0.65"
+              />
+            </div>
+          </section>
+
+          <!-- Section 3: Skip Rules -->
+          <section class="settings-section">
+            <h2 class="section-heading">Skip Rules</h2>
+            <div id="category-rules-list" class="category-rules-list"></div>
+          </section>
+
+          <!-- Section 4: Detection Head -->
+          <section class="settings-section">
+            <h2 class="section-heading">Detection Head</h2>
+            <div class="head-card">
+              <div class="head-status-line" id="custom-head-status">Built-in SponsorSkipperNet v1</div>
+              <div class="head-actions">
+                <button type="button" class="btn btn-surface btn-sm flex-1" id="btn-import-head">
+                  Import Model (.onnx)
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-surface btn-sm hidden"
+                  id="btn-reset-head"
+                >
+                  Reset
+                </button>
+              </div>
+              <input
+                type="file"
+                id="input-custom-head"
+                class="hidden"
+                accept=".onnx"
+              />
+            </div>
+          </section>
+
+          <!-- Section 5: Site Access -->
+          <section class="settings-section">
+            <h2 class="section-heading">Site Access</h2>
+            <div class="field-hint">
+              Enabled by default on youtube.com. Other sites are disabled until you opt in and stay saved here.
+            </div>
+            <div id="enabled-sites-list" class="enabled-sites-list"></div>
+          </section>
+
+          <!-- Section 6: General -->
+          <section class="settings-section">
+            <h2 class="section-heading">General</h2>
+
+            <label class="checkbox-row">
+              <input type="checkbox" id="setting-enabled" checked />
+              <span>Enable extension</span>
+            </label>
+
+            <label class="checkbox-row">
+              <input type="checkbox" id="setting-auto-analyze" checked />
+              <span>Auto-scan on page open</span>
+            </label>
+
+            <label class="checkbox-row">
+              <input type="checkbox" id="setting-speculative-prefetch" checked />
+              <span>Prefetch audio ahead of playback</span>
+            </label>
+
+            <label class="checkbox-row">
+              <input type="checkbox" id="setting-skip-on-seek" />
+              <span>Auto-skip on manual seek</span>
+            </label>
+
+            <div class="field-grid-2">
+              <div class="field">
+                <label class="field-label" for="setting-notice-duration">Undo Notice (sec)</label>
+                <input
+                  type="number"
+                  id="setting-notice-duration"
+                  class="input"
+                  min="1"
+                  max="15"
+                  step="1"
+                  value="4"
+                />
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="setting-cache-ttl">Cache TTL (hours)</label>
+                <input
+                  type="number"
+                  id="setting-cache-ttl"
+                  class="input"
+                  min="0"
+                  max="720"
+                  step="1"
+                  value="168"
+                />
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <footer class="settings-footer">
+          <div id="settings-toast" class="toast hidden"></div>
+          <div class="footer-actions">
+            <button type="button" class="btn btn-primary flex-1" id="btn-save-settings">
+              Save Settings
+            </button>
+            <button type="button" class="btn btn-surface" id="btn-clear-cache">
+              Clear Cache
+            </button>
+            <button type="button" class="btn btn-surface" id="btn-reset-stats">
+              Reset Stats
+            </button>
+          </div>
+        </footer>
+      </main>
+
+      <!-- Untested Website / Site Policy Confirmation Dialog -->
+      <div
+        id="site-confirm-modal"
+        class="modal-backdrop hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="site-confirm-title"
+      >
+        <div class="modal-card" id="site-confirm-card">
+          <span class="modal-badge" id="site-confirm-badge">Untested Website</span>
+          <h2 class="modal-title" id="site-confirm-title">Enable on this website?</h2>
+          <div id="site-confirm-warn-box" class="modal-warn-callout hidden">
+            <p class="modal-warn-lead" id="site-confirm-warn-lead"></p>
+            <p class="modal-warn-reason hidden" id="site-confirm-warn-reason"></p>
+          </div>
+          <p class="modal-body" id="site-confirm-body">
+            SponsorSkipperNet has not been tested on <strong id="site-confirm-host">this site</strong>.
+            While it may work on standard HTML5 players, it could fail to detect segments,
+            misfire, or interfere with playback. Use at your own risk.
+          </p>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-surface flex-1" id="btn-confirm-cancel">
+              Cancel
+            </button>
+            <button type="button" class="btn btn-warn flex-1" id="btn-confirm-enable">
+              Enable Anyway
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script src="popup.js" defer></script>
+  </body>
+</html>
