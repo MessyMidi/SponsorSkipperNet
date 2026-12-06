@@ -1,6 +1,8 @@
 import { mergeDiscoveredSegments, mergeTimeRanges } from "../core/scan-window";
 import { uint8ArrayToBase64 } from "../core/wav";
+import { BATTERY_PAUSE_MESSAGE } from "../shared/messages";
 import type {
+  BatteryPauseState,
   ClearOffscreenVideoCacheRequest,
   ClearVideoCacheRequest,
   EncodeAudioBatchRequest,
@@ -51,6 +53,7 @@ import {
 import type {
   AnalysisStatus,
   CustomHeadInfo,
+  ExtensionSettings,
   LocalUsageStats,
   SponsorSegment,
   TimeRange,
@@ -295,6 +298,12 @@ chrome.runtime.onStartup.addListener(() => {
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === "sync" && SETTINGS_KEY in changes) {
     void syncCustomSiteScripts();
+    const { oldValue, newValue } = changes[SETTINGS_KEY];
+    const wasEnabled = (oldValue as Partial<ExtensionSettings> | undefined)?.pauseOnBattery === true;
+    const isEnabled = (newValue as Partial<ExtensionSettings> | undefined)?.pauseOnBattery === true;
+    if (wasEnabled !== isEnabled) {
+      void syncBatteryPauseSetting();
+    }
   }
 });
 
@@ -383,10 +392,14 @@ async function ensureOffscreenDocument(): Promise<void> {
 
   creatingOffscreen = (async () => {
     try {
+      const reasons = [chrome.offscreen.Reason.WORKERS];
+      if ("BATTERY_STATUS" in chrome.offscreen.Reason) {
+        reasons.push(chrome.offscreen.Reason.BATTERY_STATUS);
+      }
       await chrome.offscreen.createDocument({
         url: OFFSCREEN_DOCUMENT_PATH,
-        reasons: [chrome.offscreen.Reason.WORKERS],
-        justification: "Run local pure-audio ONNX sponsor detection via WebGPU/WASM",
+        reasons,
+        justification: "Run local ONNX sponsor detection and monitor battery power when requested",
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -412,6 +425,60 @@ async function forwardToOffscreen<T>(message: RuntimeRequest): Promise<T> {
       resolve(response);
     });
   });
+}
+
+let batteryPauseSync: Promise<void> | null = null;
+let batteryPauseBroadcast = Promise.resolve();
+let batteryPaused: boolean | undefined;
+let batteryWork = new AbortController();
+
+function setBatteryPaused(paused: boolean): void {
+  if (paused === batteryPaused) return;
+  batteryPaused = paused;
+  if (paused) {
+    batteryWork.abort(new Error(BATTERY_PAUSE_MESSAGE));
+  } else {
+    batteryWork = new AbortController();
+  }
+
+  // Preserve transition order across tabs, including a quick unplug and reconnect.
+  batteryPauseBroadcast = batteryPauseBroadcast.then(async () => {
+    const tabs = await chrome.tabs.query({});
+    for (const { id } of tabs) {
+      if (id !== undefined) {
+        void chrome.tabs.sendMessage(id, { type: "BATTERY_PAUSE_CHANGED", paused })
+          .catch(() => undefined);
+      }
+    }
+  }).catch(() => undefined);
+}
+
+function syncBatteryPauseSetting(): Promise<void> {
+  // Serialize setting changes so a delayed battery read cannot re-enable an old preference.
+  const next = (batteryPauseSync ?? Promise.resolve()).then(async () => {
+    const { pauseOnBattery } = await loadSettings();
+    if (pauseOnBattery || await hasOffscreenDocument()) {
+      const response = await forwardToOffscreen<{ ok: boolean }>({
+        type: "SET_BATTERY_PAUSE",
+        enabled: pauseOnBattery,
+      });
+      if (!response?.ok) throw new Error("Unable to read battery power state");
+    } else {
+      setBatteryPaused(false);
+    }
+  }).catch(() => {
+    if (batteryPauseSync === next) {
+      batteryPauseSync = null;
+      setBatteryPaused(false);
+    }
+  });
+  batteryPauseSync = next;
+  return next;
+}
+
+async function getBatteryPauseState(): Promise<BatteryPauseState> {
+  await (batteryPauseSync ?? syncBatteryPauseSetting());
+  return { paused: batteryPaused === true };
 }
 
 let cachedBuiltinVersion: string | null = null;
@@ -479,7 +546,7 @@ function updateActionBadge(tabId: number, status: AnalysisStatus): void {
       void chrome.action.setBadgeBackgroundColor({ tabId, color: "#ef4444" }).catch(() => undefined);
       return;
     }
-    if (status.phase === "disabled") {
+    if (status.phase === "disabled" || status.phase === "paused_on_battery") {
       void chrome.action.setBadgeText({ tabId, text: "" }).catch(() => undefined);
       return;
     }
@@ -496,7 +563,13 @@ function updateActionBadge(tabId: number, status: AnalysisStatus): void {
 }
 
 async function handlePrefetchMedia(req: PrefetchMediaRequest): Promise<PrefetchMediaResponse> {
+  await getBatteryPauseState();
+  const batterySignal = batteryWork.signal;
+  const controller = new AbortController();
+  const abortForBattery = () => controller.abort(batterySignal.reason);
   try {
+    batterySignal.throwIfAborted();
+    batterySignal.addEventListener("abort", abortForBattery, { once: true });
     const urlObj = new URL(req.url);
     if (urlObj.protocol !== "http:" && urlObj.protocol !== "https:") {
       return { ok: false, status: 0, error: "Unsupported protocol for prefetch" };
@@ -507,7 +580,6 @@ async function handlePrefetchMedia(req: PrefetchMediaRequest): Promise<PrefetchM
       headers["Range"] = req.rangeHeader;
     }
 
-    const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     let resp: Response;
     try {
@@ -550,6 +622,7 @@ async function handlePrefetchMedia(req: PrefetchMediaRequest): Promise<PrefetchM
     }
 
     const buf = await resp.arrayBuffer();
+    batterySignal.throwIfAborted();
     if (buf.byteLength === 0 || buf.byteLength > maxBytes) {
       return {
         ok: false,
@@ -575,6 +648,8 @@ async function handlePrefetchMedia(req: PrefetchMediaRequest): Promise<PrefetchM
       status: 0,
       error: err instanceof Error ? err.message : String(err),
     };
+  } finally {
+    batterySignal.removeEventListener("abort", abortForBattery);
   }
 }
 
@@ -582,6 +657,8 @@ async function handleEncodeAudioBatch(
   req: EncodeAudioBatchRequest
 ): Promise<EncodeAudioBatchResponse> {
   try {
+    await getBatteryPauseState();
+    batteryWork.signal.throwIfAborted();
     const resp = await forwardToOffscreen<EncodeAudioBatchResponse>(req);
     return resp ?? { ok: false, error: "Local audio encoder returned empty response" };
   } catch (err) {
@@ -593,6 +670,8 @@ async function handlePredictSponsorHead(
   req: PredictSponsorHeadRequest
 ): Promise<PredictSponsorHeadResponse> {
   try {
+    await getBatteryPauseState();
+    batteryWork.signal.throwIfAborted();
     const resp = await forwardToOffscreen<PredictSponsorHeadResponse>(req);
     return resp ?? { ok: false, error: "Local SponsorSkipperNet head returned empty response" };
   } catch (err) {
@@ -754,6 +833,17 @@ chrome.runtime.onMessage.addListener((message: RuntimeRequest, sender, sendRespo
   }
 
   switch (message.type) {
+    case "GET_BATTERY_PAUSE":
+      void getBatteryPauseState().then(sendResponse);
+      return true;
+
+    case "BATTERY_PAUSE_CHANGED":
+      if (sender.url === chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH)) {
+        setBatteryPaused(message.paused);
+        sendResponse({ ok: true });
+      }
+      return false;
+
     case "ENCODE_AUDIO_BATCH":
       void handleEncodeAudioBatch(message).then(sendResponse);
       return true;
@@ -850,6 +940,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeRequest, sender, sendRespo
     case "GET_TAB_STATUS": {
       const req = message as GetTabStatusRequest;
       const status = tabStatusMap.get(req.tabId);
+      if (!status) void getBatteryPauseState();
       const resp: GetTabStatusResponse = status ? { ok: true, status } : { ok: false };
       sendResponse(resp);
       return false;

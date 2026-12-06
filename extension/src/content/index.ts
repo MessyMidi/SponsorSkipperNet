@@ -69,7 +69,10 @@ import {
 } from "../core/webm";
 import { MEDIA_HOOK_CHANNEL } from "../injected/media-hook";
 import { DEFAULT_SETTINGS } from "../shared/categories";
+import { BATTERY_PAUSE_MESSAGE } from "../shared/messages";
 import type {
+  BatteryPauseChanged,
+  BatteryPauseState,
   EncodeAudioBatchResponse,
   GetCachedSegmentsResponse,
   GetModelInfoResponse,
@@ -627,8 +630,11 @@ function bootstrap(): void {
   winFlag.__ssnContentBootstrapped = true;
 
   const pageHostname = window.location.hostname;
+  let batteryPaused = false;
+  let batteryPauseKnown = false;
+  let initialBatteryPause: Promise<void> | undefined;
   const isEnabledForCurrentPage = (settings: ExtensionSettings): boolean =>
-    settings.enabled && isSiteEnabled(pageHostname, settings.enabledSites);
+    settings.enabled && !batteryPaused && isSiteEnabled(pageHostname, settings.enabledSites);
   const toEffectiveSettings = (settings: ExtensionSettings): ExtensionSettings =>
     isEnabledForCurrentPage(settings) ? settings : { ...settings, enabled: false };
   const getDisabledReason = (settings: ExtensionSettings): string =>
@@ -800,6 +806,53 @@ function bootstrap(): void {
     isPrefetchRunning = false;
     isMseFlushRunning = false;
     return { gen: generation, signal: activeAbortController.signal };
+  }
+
+  function reportDisabled(settings: ExtensionSettings, clearResults = false): void {
+    if (batteryPaused && settings.enabled && isSiteEnabled(pageHostname, settings.enabledSites)) {
+      reportStatus({
+        phase: "paused_on_battery",
+        message: BATTERY_PAUSE_MESSAGE,
+        acquisitionMode: "idle",
+        activeBackend: "unknown",
+        segments: [],
+        scannedRanges: [],
+        videoElapsedMs: 0,
+      });
+    } else {
+      reportStatus({
+        phase: "disabled",
+        message: getDisabledReason(settings),
+        ...(clearResults ? { segments: [], scannedRanges: [] } : {}),
+      });
+    }
+  }
+
+  function setBatteryPaused(paused: boolean): void {
+    batteryPauseKnown = true;
+    if (paused === batteryPaused) {
+      // The service worker may have restarted and lost the tab's status.
+      if (paused && currentPhase === "paused_on_battery") reportDisabled(currentSettings);
+      return;
+    }
+    const wasEnabled = isEnabledForCurrentPage(currentSettings);
+    batteryPaused = paused;
+    if (paused && wasEnabled) {
+      cancelActiveRun();
+      skipController.setSettings(toEffectiveSettings(currentSettings));
+      reportDisabled(currentSettings);
+    } else if (!paused && settingsLoaded && isEnabledForCurrentPage(currentSettings)) {
+      checkMediaPresence();
+    }
+  }
+
+  async function loadInitialBatteryPause(settings: ExtensionSettings): Promise<void> {
+    if (!settings.pauseOnBattery || batteryPauseKnown) return;
+    initialBatteryPause ??= sendRuntimeMessage<BatteryPauseState>({ type: "GET_BATTERY_PAUSE" })
+      .then((state) => {
+        if (!batteryPauseKnown && state) setBatteryPaused(state.paused);
+      });
+    await initialBatteryPause;
   }
 
   function resetMediaState(clearOffscreenKey?: string): void {
@@ -2489,6 +2542,7 @@ function bootstrap(): void {
     forceRefresh?: boolean;
     afterSpaNavigation?: boolean;
   }): Promise<void> {
+    if (batteryPaused) return;
     const forceRefresh = Boolean(options?.forceRefresh);
     const afterSpaNavigation = Boolean(options?.afterSpaNavigation);
     const initialMediaEl = findPrimaryMediaElement(document);
@@ -2510,20 +2564,18 @@ function bootstrap(): void {
 
     try {
       const settings = await loadSettings();
+      await loadInitialBatteryPause(settings);
       if (isStale(gen, signal)) return;
       settingsLoaded = true;
       currentSettings = settings;
-      skipController.setSettings(toEffectiveSettings(settings));
 
       if (!isEnabledForCurrentPage(settings)) {
-        reportStatus({
-          phase: "disabled",
-          message: getDisabledReason(settings),
-          segments: [],
-          scannedRanges: [],
-        });
+        skipController.setSettings(toEffectiveSettings(settings));
+        reportDisabled(settings, true);
         return;
       }
+      const resumingFromBattery = currentPhase === "paused_on_battery";
+      if (!resumingFromBattery) skipController.setSettings(settings);
 
       // After an SPA history transition, wait for the player to actually swap out the previous
       // video's MediaSource/src before clearing old tracks or reading duration.
@@ -2617,6 +2669,7 @@ function bootstrap(): void {
         duration: dur,
       };
       skipController.setMedia(mediaEl, mediaKey);
+      if (resumingFromBattery) skipController.setSettings(settings);
       skipController.setPlaybackMonitor((time) => {
         latestPlaybackTime = time;
       });
@@ -2858,17 +2911,21 @@ function bootstrap(): void {
 
   // Listen for Popup / Background commands
   chrome.runtime.onMessage.addListener(
-    (message: TriggerContentActionRequest, _sender, sendResponse) => {
+    (message: TriggerContentActionRequest | BatteryPauseChanged, _sender, sendResponse) => {
       if (!message || typeof message !== "object" || !("type" in message)) return false;
 
       switch (message.type) {
+        case "BATTERY_PAUSE_CHANGED":
+          setBatteryPaused(message.paused);
+          return false;
+
         case "TRIGGER_REANALYZE":
           void analyzeCurrentMedia({ forceRefresh: message.forceRefresh ?? true });
           sendResponse({ ok: true });
           return false;
 
         case "SEEK_TO_TIME":
-          if (typeof message.time === "number" && Number.isFinite(message.time)) {
+          if (!batteryPaused && typeof message.time === "number" && Number.isFinite(message.time)) {
             skipController.seekTo(message.time);
           }
           sendResponse({ ok: true });
@@ -2876,22 +2933,24 @@ function bootstrap(): void {
 
         case "SETTINGS_UPDATED":
           void (async () => {
+            const next = message.settings ?? (await loadSettings());
+            await loadInitialBatteryPause(next);
             const prevEffectiveEnabled = isEnabledForCurrentPage(currentSettings);
             const prevSponsorTh = currentSettings.sponsorThreshold;
             const prevOtherTh = currentSettings.otherThreshold;
-            const next = message.settings ?? (await loadSettings());
             settingsLoaded = true;
             currentSettings = next;
             const nextEffectiveEnabled = isEnabledForCurrentPage(next);
-            skipController.setSettings(toEffectiveSettings(next));
+            if (!nextEffectiveEnabled || currentPhase !== "paused_on_battery") {
+              skipController.setSettings(toEffectiveSettings(next));
+            }
 
             if (!nextEffectiveEnabled) {
               cancelActiveRun();
-              reportStatus({
-                phase: "disabled",
-                message: getDisabledReason(next),
-              });
-            } else if (!prevEffectiveEnabled && (currentPhase === "disabled" || !currentMediaKey)) {
+              reportDisabled(next);
+            } else if (!prevEffectiveEnabled && (
+              currentPhase === "disabled" || currentPhase === "paused_on_battery" || !currentMediaKey
+            )) {
               void analyzeCurrentMedia({ forceRefresh: false });
             } else if (
               !isPrefetchRunning &&
@@ -2913,7 +2972,7 @@ function bootstrap(): void {
 
   // Generic SPA navigation + media element discovery loop
   const checkMediaPresence = (navTrigger?: "pushState" | "replaceState"): void => {
-    if (settingsLoaded && !isEnabledForCurrentPage(currentSettings)) {
+    if (!settingsLoaded || !isEnabledForCurrentPage(currentSettings)) {
       return;
     }
     const nextPageBase = buildCanonicalPageBase(window.location.href);
@@ -2997,7 +3056,7 @@ function bootstrap(): void {
       return;
     }
 
-    if (pageChanged || !currentMediaKey) {
+    if (pageChanged || !currentMediaKey || currentPhase === "paused_on_battery") {
       void analyzeCurrentMedia({ forceRefresh: false, afterSpaNavigation: pageChanged });
       return;
     }
@@ -3048,13 +3107,15 @@ function bootstrap(): void {
 
   const start = (): void => {
     void loadSettings()
-      .then((settings) => {
-        settingsLoaded = true;
+      .then(async (settings) => {
         currentSettings = settings;
+        await loadInitialBatteryPause(settings);
         skipController.setSettings(toEffectiveSettings(settings));
+        if (batteryPaused) reportDisabled(settings);
       })
       .catch(() => undefined)
       .finally(() => {
+        settingsLoaded = true;
         checkMediaPresence();
         if (mediaPollTimer === null) {
           mediaPollTimer = window.setInterval(() => checkMediaPresence(), 1000);

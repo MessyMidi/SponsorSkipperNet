@@ -5,6 +5,7 @@ import {
 } from "../core/format";
 import { getTotalScannedSeconds, mergeTimeRanges } from "../core/scan-window";
 import { CATEGORY_LIST, CATEGORY_MAP, DEFAULT_SETTINGS } from "../shared/categories";
+import { BATTERY_PAUSE_MESSAGE } from "../shared/messages";
 import type {
   GetModelInfoResponse,
   GetTabStatusResponse,
@@ -190,6 +191,8 @@ function getPhaseDisplay(phase: AnalysisPhase): {
       return { label: "Scan Complete", tone: "is-ready" };
     case "disabled":
       return { label: "Paused", tone: "" };
+    case "paused_on_battery":
+      return { label: BATTERY_PAUSE_MESSAGE, tone: "" };
     case "error":
       return { label: "Error", tone: "is-error" };
     case "idle":
@@ -271,6 +274,7 @@ async function initPopup(): Promise<void> {
   const enabledSitesList = byId<HTMLElement>("enabled-sites-list");
 
   const inputEnabled = byId<HTMLInputElement>("setting-enabled");
+  const inputPauseOnBattery = byId<HTMLInputElement>("setting-pause-on-battery");
   const inputAutoAnalyze = byId<HTMLInputElement>("setting-auto-analyze");
   const inputSpeculativePrefetch = byId<HTMLInputElement>("setting-speculative-prefetch");
   const inputSkipOnSeek = byId<HTMLInputElement>("setting-skip-on-seek");
@@ -381,6 +385,7 @@ async function initPopup(): Promise<void> {
     otherThresholdVal.textContent = otherTh.toFixed(2);
 
     inputAutoAnalyze.checked = settings.autoAnalyzeOnOpen;
+    inputPauseOnBattery.checked = settings.pauseOnBattery;
     inputSpeculativePrefetch.checked = settings.speculativePrefetch;
     inputSkipOnSeek.checked = settings.skipOnSeekToSegment;
     inputNoticeDuration.value = String(
@@ -660,6 +665,7 @@ async function initPopup(): Promise<void> {
       sponsorThreshold: Number(sponsorThreshold.toFixed(2)),
       otherThreshold: Number(otherThreshold.toFixed(2)),
       autoAnalyzeOnOpen: inputAutoAnalyze.checked,
+      pauseOnBattery: inputPauseOnBattery.checked,
       speculativePrefetch: inputSpeculativePrefetch.checked,
       skipOnSeekToSegment: inputSkipOnSeek.checked,
       skipNoticeDurationSec,
@@ -976,7 +982,10 @@ async function initPopup(): Promise<void> {
     }
 
     btnReanalyze.disabled =
-      !currentSettings.enabled || isActiveSiteDisabled() || status.phase === "loading_model";
+      !currentSettings.enabled ||
+      isActiveSiteDisabled() ||
+      status.phase === "loading_model" ||
+      status.phase === "paused_on_battery";
     renderSegments(status.segments ?? []);
   }
 

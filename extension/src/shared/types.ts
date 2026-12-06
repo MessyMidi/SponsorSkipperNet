@@ -76,6 +76,7 @@ export interface ExtensionSettings {
   inferenceBackend: InferenceBackendPreference;
   autoAnalyzeOnOpen: boolean;
   speculativePrefetch: boolean;
+  pauseOnBattery: boolean;
   sponsorThreshold: number; // Default 0.85 (V2.2-Lite balanced-safe; 0.88-0.90 ultra-safe)
   otherThreshold: number; // Default 0.65 for selfpromo/interaction/intro/outro
   skipOnSeekToSegment: boolean;
@@ -92,6 +93,7 @@ export type AnalysisPhase =
   | "scanning_local"
   | "listening_live"
   | "ready"
+  | "paused_on_battery"
   | "disabled"
   | "error";
 

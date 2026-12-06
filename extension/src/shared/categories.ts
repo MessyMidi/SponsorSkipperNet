@@ -74,6 +74,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   inferenceBackend: "auto",
   autoAnalyzeOnOpen: true,
   speculativePrefetch: true,
+  pauseOnBattery: false,
   sponsorThreshold: 0.85,
   otherThreshold: 0.65,
   skipOnSeekToSegment: false,
