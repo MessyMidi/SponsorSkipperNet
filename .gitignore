@@ -1,0 +1,34 @@
+# Node / Extension build artifacts
+extension/node_modules/
+extension/dist/
+extension/public/models/*.onnx
+*.js.map
+*.tsbuildinfo
+
+# Python environments & caches
+.venv/
+training/.venv/
+inference/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+
+# Local training data, checkpoints & raw exports
+training/data/
+training/checkpoints/
+training/exports/
+training/features/
+*.pt
+*.pth
+*.npz
+
+# Release archives & OS junk
+release-artifacts/
+*.zip
+*.tar.gz
+.DS_Store
+Thumbs.db

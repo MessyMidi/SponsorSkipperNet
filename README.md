@@ -1,0 +1,116 @@
+<div align="center">
+
+![icon](./extension/public/icons/icon128.png)
+
+# SponsorSkipperNet
+
+Local pure-audio temporal segment localization model & browser extension for marking and skipping in-video sponsor segments.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-0ea5e9.svg)](LICENSE)
+[![Model: v1 (30.4 MiB)](https://img.shields.io/badge/Model-v1%20(30.4%20MiB)-10b981.svg)](MODEL_CARD.md)
+
+**English** · [简体中文](README.zh-CN.md)
+
+[Models & Benchmarks](#models--benchmarks) · [Site Compatibility & Compliance](#site-compatibility--compliance) · [Quick Start](#quick-start) · [Site Policy](#website-detection--policy) · [Docs](#docs)
+
+<img width="1817" height="1337" alt="image" src="https://github.com/user-attachments/assets/2297d96d-df03-41ac-8c9c-9fe6803bfcf7" />
+
+</div>
+
+---
+
+**SponsorSkipperNet** is both a Chromium browser extension and a pure-audio temporal segment localization model built on **SenseVoice Encoder**, trained on thousands of hours of mixed Chinese and English community-annotated data.
+
+All inference runs locally on your device without external APIs or crowdsourced lookup databases — newly published videos work right away, and no audio or browsing data ever leaves your device.
+
+## Features
+
+- **5-category timeline localization**: detects **intros** (`intro`), **outros** (`outro`), **sponsor reads** (`sponsor`, auto-skip by default), **self-promotions** (`selfpromo`), and **interaction reminders** (`interaction`) directly from audio and marks them on the video progress bar.
+- **Per-category rules & guardrails**: configure each category as auto-skip, prompt, highlight, or disabled, with one-click Undo after skipping.
+- **Offline CLI**: analyze local audio/video files from the command line and export JSON, SRT subtitles, or FFmpeg chapters (see [inference/README.md](inference/README.md)).
+
+## Models & Benchmarks
+
+Two model variants are currently available:
+
+- **`v1-full`**: the original 70-layer SenseVoice Encoder model (`~166 MB`), offering higher accuracy for reference and offline inference.
+- **`v1`** *(bundled by default)*: a lightweight version distilled from `v1-full` (14-layer SenseVoice Encoder + 4-bit quantization, `30.4 MiB` total weights, `~34 MiB` extension package) designed for local real-time browser inference.
+
+Evaluated on **1,249 unseen-creator videos** (zero creator overlap between training and validation):
+
+| Variant | Weight Size | Sponsor Precision / Recall | Segment F1 | Ad-Free FPR | End-Boundary Error |
+| --- | --- | --- | --- | --- | --- |
+| **`v1`** (default) | `30.4 MiB` | `96.0%` / `79.3%` | `0.8685` | `1.53%` (`0.51%` strict) | `0.98s` (`91.7%` within ±2s) |
+| **`v1-full`** | `~166 MB` | `97.8%` / `85.0%` | `0.9095` | `0.85%` | `0.89s` |
+
+See [MODEL_CARD.md](MODEL_CARD.md) for full benchmarks, per-category metrics, architecture details, and limitations.
+
+## Site Compatibility & Compliance
+
+The browser extension is built primarily for **YouTube**, and only YouTube is enabled by default (all other websites are disabled until you explicitly opt in from the popup).
+
+Because SponsorSkipperNet detects segments purely from audio, it does not bind to a single platform. Instead, it uses a **heuristic audio-capture and progress-bar discovery pipeline**, which allows it to work on most streaming websites that play media with standard HTML5 `<video>` / `<audio>` elements (such as Vimeo, online courses, and podcasts) once enabled.
+
+> [!WARNING]
+> **Do not use on strict Mainland China streaming platforms**
+>
+> For platforms with stricter legal and anti-tampering enforcement (such as Youku or Bilibili), **please do not use this extension even if the generic heuristic happens to work**, so as to avoid potential legal/ToS issues and account risk-control penalties.
+
+For compliance and to respect site owners' wishes, website developers who do not want SponsorSkipperNet used on their site can declare a global policy variable to prevent activation or display a risk warning before enabling (see [Website Detection & Policy](#website-detection--policy) below).
+
+## Quick Start
+
+### Browser Extension (Chrome / Edge / Brave)
+
+1. Download `sponsorskippernet-chrome-*.zip` from [GitHub Releases](../../releases) and unzip it.
+2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder.
+
+<details>
+<summary>Build from source</summary>
+
+```bash
+node scripts/sync-weights.mjs
+cd extension
+pnpm install && pnpm build
+```
+
+Load `extension/dist` in `chrome://extensions`.
+
+</details>
+
+## Website Detection & Policy
+
+Websites can detect SponsorSkipperNet and declare a site-level policy using global variables on `window`:
+
+- **Detect extension**: when SponsorSkipperNet is active on a page, `window.__SPONSOR_SKIPPER_NET__` is set to `{ active: true, version }`.
+- **Not recommended (yellow risk warning when enabling)**:
+  ```js
+  window.__SPONSOR_SKIPPER_NET_POLICY__ = "warn";
+  // Or with a custom message:
+  window.__SPONSOR_SKIPPER_NET_POLICY__ = {
+    mode: "warn",
+    reason: "Optional message shown to the user",
+  };
+  ```
+- **Disable extension (block activation on your site)**:
+  ```js
+  window.__SPONSOR_SKIPPER_NET_POLICY__ = "disable";
+  // Or with a custom message:
+  window.__SPONSOR_SKIPPER_NET_POLICY__ = {
+    mode: "disable",
+    reason: "Optional message shown to the user",
+  };
+  ```
+
+## Docs
+
+- [MODEL_CARD.md](MODEL_CARD.md): model details, full benchmarks, and limitations
+- [docs/architecture.md](docs/architecture.md): audio capture, timeline overlay, and playback guardrails
+- [docs/training.md](docs/training.md): training and ONNX export on custom datasets
+- [inference/README.md](inference/README.md): offline CLI usage
+- [weights/README.md](weights/README.md): pretrained weight files
+- [PRIVACY.md](PRIVACY.md): privacy policy
+
+## License
+
+[MIT License](LICENSE)

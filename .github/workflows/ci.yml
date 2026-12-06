@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  extension-ci:
+    name: Extension Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: "pnpm"
+          cache-dependency-path: extension/pnpm-lock.yaml
+      - name: Install extension dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Run unit tests
+        run: pnpm test
+      - name: Sync pretrained ONNX weights into extension
+        run: node ../scripts/sync-weights.mjs
+      - name: Build production extension bundle (no sourcemaps)
+        run: pnpm build
+      - name: Verify production bundle constraints (no .js.map & zip < 60 MB)
+        run: |
+          if find dist -name "*.map" | grep -q .; then
+            echo "ERROR: Unexpected sourcemap files in production dist" >&2
+            exit 1
+          fi
+          UNCOMPRESSED_BYTES=$(du -sb dist | awk '{print $1}')
+          echo "Production dist/ uncompressed size: $((UNCOMPRESSED_BYTES / 1024 / 1024)) MB (${UNCOMPRESSED_BYTES} bytes)"
+          (cd dist && zip -9 -r /tmp/extension-ci-check.zip . >/dev/null)
+          ZIP_BYTES=$(stat -c%s /tmp/extension-ci-check.zip)
+          rm -f /tmp/extension-ci-check.zip
+          echo "Production extension ZIP size: $((ZIP_BYTES / 1024 / 1024)) MB (${ZIP_BYTES} bytes)"
+          if [ "${ZIP_BYTES}" -gt 62914560 ]; then
+            echo "ERROR: Production extension ZIP exceeds 60 MB budget (${ZIP_BYTES} bytes)!" >&2
+            exit 1
+          fi
+
+  python-ci:
+    name: Python Compile & CPU Smoke Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Syntax check all Python sources
+        run: |
+          python -m py_compile $(find training inference -name "*.py")
+      - name: Install CPU PyTorch, ONNX Runtime & pytest
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install numpy scipy onnx onnxruntime onnxscript rich tqdm pytest
+      - name: Run CPU smoke & DSP parity tests
+        env:
+          PYTHONPATH: training
+        run: pytest -v training/tests
