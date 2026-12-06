@@ -204,4 +204,61 @@ describe("scan-window planner", () => {
     expect(finalSegs[0].start).toBe(40.6);
     expect(finalSegs[1].end).toBe(238.0);
   });
+
+  it("holds back short unfinished islands (<120s) to prevent OOD false positives while allowing short full videos", () => {
+    const hallucinatedPrefix: SponsorSegment = {
+      id: "sponsor-195-447",
+      category: "sponsor",
+      start: 19.5,
+      end: 44.7,
+      confidence: 0.8,
+      reason: "short-prefix-ood",
+      source: "local-onnx",
+    };
+    const hallucinatedMidBatch: SponsorSegment = {
+      id: "sponsor-1440-1599",
+      category: "sponsor",
+      start: 144.0,
+      end: 159.9,
+      confidence: 0.82,
+      reason: "isolated-seek-batch-ood",
+      source: "local-onnx",
+    };
+
+    // Unfinished 60s prefix of a 564s video -> suppress premature segments
+    expect(
+      stabilizeStreamingSegments({
+        existing: [],
+        incoming: [hallucinatedPrefix],
+        islandStart: 0,
+        islandEnd: 60,
+        totalDuration: 564,
+        isFinalPass: false,
+      })
+    ).toEqual([]);
+
+    // Isolated 60s seek island [120, 180] of a 564s video -> suppress premature segments
+    expect(
+      stabilizeStreamingSegments({
+        existing: [],
+        incoming: [hallucinatedMidBatch],
+        islandStart: 120,
+        islandEnd: 180,
+        totalDuration: 564,
+        isFinalPass: false,
+      })
+    ).toEqual([]);
+
+    // Short 60s video finished (isFinalPass=true) -> allow segment normally
+    const shortVideoFinal = stabilizeStreamingSegments({
+      existing: [],
+      incoming: [hallucinatedPrefix],
+      islandStart: 0,
+      islandEnd: 60,
+      totalDuration: 60,
+      isFinalPass: true,
+    });
+    expect(shortVideoFinal).toHaveLength(1);
+    expect(shortVideoFinal[0].start).toBe(19.5);
+  });
 });

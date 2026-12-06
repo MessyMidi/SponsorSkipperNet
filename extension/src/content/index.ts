@@ -96,6 +96,7 @@ import { SkipController } from "./skip-controller";
 const BATCH_DURATION_SEC = 60;
 const BATCH_OVERLAP_FRAGMENTS = 1;
 const MAX_ISLAND_BRIDGE_GAP_SEC = 2;
+const MIN_STREAMING_ISLAND_SEC = 120; // Require >=2m context before mid-scan head predictions
 const DIRECT_FETCH_MAX_BYTES = 24 * 1024 * 1024;
 const SIMPLE_FULL_GET_MAX_BYTES = 16 * 1024 * 1024;
 const SIDX_PROBE_BYTES = 65536;
@@ -955,9 +956,15 @@ function bootstrap(): void {
       ensureFilledMaskCapacity(endIdx + 2);
       filledMask!.fill(1, startIdx, endIdx);
 
-      if (params.runHeadPredict !== false) {
-        const island = findContiguousIslandAround(filledMask!, startIdx, endIdx);
-        const liveDur = Math.max(totalDuration, getEffectiveDuration(), filledEnd);
+      const island = findContiguousIslandAround(filledMask!, startIdx, endIdx);
+      const liveDur = Math.max(totalDuration, getEffectiveDuration(), filledEnd);
+      const islandSpan = Math.max(0, island.end - island.start);
+      const hasUnfinishedFrontier =
+        island.start > 5 || (liveDur > 0 && island.end < liveDur - 5);
+      const hasEnoughContext =
+        params.isFinalPass || !hasUnfinishedFrontier || islandSpan >= MIN_STREAMING_ISLAND_SEC;
+
+      if (params.runHeadPredict !== false && hasEnoughContext) {
         const predResp = await sendRuntimeMessage<PredictSponsorHeadResponse>({
           type: "PREDICT_SPONSOR_HEAD",
           mediaKey: currentMediaKey,
@@ -1031,7 +1038,8 @@ function bootstrap(): void {
     audioBuf: ArrayBuffer,
     gen: number,
     signal: AbortSignal,
-    overrideKeepStartSec?: number
+    overrideKeepStartSec?: number,
+    isPartialStream = false
   ): Promise<void> {
     const isWebm = looksLikeWebmHeader(new Uint8Array(audioBuf));
     const rawBatches = isWebm
@@ -1094,7 +1102,7 @@ function bootstrap(): void {
         message: buildScanningMessage(dur),
       });
 
-      const isFinalPass = remaining.size === 0;
+      const isFinalPass = !isPartialStream && remaining.size === 0;
       const nearPlayback =
         playhead >= item.coreStartSec - 15 && playhead <= item.coreEndSec + 90;
       const shouldPredictNow =
@@ -1561,7 +1569,7 @@ function bootstrap(): void {
               pos += buf.byteLength;
             }
             try {
-              await processFmp4Buffer(merged.buffer, gen, signal);
+              await processFmp4Buffer(merged.buffer, gen, signal, undefined, true);
               if (scannedRanges.length > 0) return true;
             } catch (err) {
               if (err instanceof FatalInferenceError) throw err;
@@ -2156,7 +2164,7 @@ function bootstrap(): void {
             }
           }
         } else {
-          await processFmp4Buffer(assembled.buffer, gen, signal, coreStartSec);
+          await processFmp4Buffer(assembled.buffer, gen, signal, coreStartSec, true);
         }
         processedAny = true;
       }

@@ -182,6 +182,8 @@ export interface StabilizeStreamingOptions {
   frontierGuardSec?: number;
   settledMarginSec?: number;
   antiJitterThresholdSec?: number;
+  /** Minimum contiguous island span (seconds) required before emitting segments on an unfinished scan. */
+  minUnfinishedIslandSec?: number;
 }
 
 function segmentOverlapSec(a: SponsorSegment, b: SponsorSegment): number {
@@ -210,6 +212,7 @@ export function stabilizeStreamingSegments(options: StabilizeStreamingOptions): 
     frontierGuardSec = 10.0,
     settledMarginSec = 90.0,
     antiJitterThresholdSec = 4.0,
+    minUnfinishedIslandSec = 120.0,
   } = options;
 
   const outside: SponsorSegment[] = [];
@@ -229,6 +232,16 @@ export function stabilizeStreamingSegments(options: StabilizeStreamingOptions): 
 
   const hasUnfinishedRightFrontier = totalDuration > 0 && islandEnd < totalDuration - 5.0;
   const hasUnfinishedLeftFrontier = islandStart > 5.0;
+  const islandSpan = Math.max(0, islandEnd - islandStart);
+
+  // Guard against short-window OOD hallucinations (e.g. [0, 60s] prefix or isolated 60s seek batch
+  // lacking enough surrounding main-video narration context).
+  if (
+    (hasUnfinishedRightFrontier || hasUnfinishedLeftFrontier) &&
+    islandSpan < minUnfinishedIslandSec
+  ) {
+    return mergeDiscoveredSegments(outside, []);
+  }
 
   const filteredIncoming = incoming.filter((seg) => {
     if (hasUnfinishedRightFrontier && seg.end >= islandEnd - frontierGuardSec) {
