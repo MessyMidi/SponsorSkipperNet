@@ -108,14 +108,14 @@ jobs:
             Local, audio-only sponsor segment detection for Chromium browsers and CLI.
 
             ### Highlights
-            - **Model `v1` (`34.6 MiB`)**: Distilled 14-layer audio encoder (`28.9 MiB` mixed Q4/Q8 `MatMulNBits` — top-3 `tp_encoders` in Q8 `b128`, remaining 11 layers in Q4 `b64`, `0.9951` cosine fidelity vs FP32) + `SponsorSkipperNet v1` head (`5.7 MiB` Q4). Complete extension archive is **~38 MiB**.
-            - **Benchmarks (1,249 unseen-creator videos)**: Sponsor PR-AUC **0.9121**, Segment F1 @ IoU ≥ 0.5 (`th=0.85`) **0.8685** (Precision **96.0%**, Recall **79.3%**, Ad-Free FPR **1.53%**, End MAE **0.98s**; strict `th=0.90` reaches **0.51%** FPR).
+            - **Model `v1.1` (`34.6 MiB`)**: QAD-distilled 14-layer audio encoder (`28.9 MiB` mixed Q4/Q8 `MatMulNBits` — 16.8k steps over 25k videos + mixed Q4/Q8 QAT, `0.9989` synthetic / `0.9935` real-audio cosine fidelity vs BF16) + `SponsorSkipperNet v1.1` head (`5.7 MiB` Q4, Stage-1 + Q4-QAT hybrid soup, `T=2.5`). Complete extension archive remains **~38 MiB**.
+            - **Benchmarks (1,249 frozen unseen-creator videos)**: Sponsor PR-AUC **0.9351** (`+2.3%` vs `v1`), Segment F1 @ IoU ≥ 0.5 (`th=0.85`) **0.8994** (`+3.1%` vs `v1`; Precision **96.6%**, Recall **84.2%**, Mean IoU **0.9368**, Start MAE **3.43s**, End MAE **0.72s** with **94.5%** within ±2s; peak F1 **0.9022** @ `th=0.80`; strict `th=0.90` reaches **0.34%** FPR / **98.8%** precision / **0.8779** F1).
             - **100% Local**: Runs on-device via ONNX Runtime WebGPU / WASM with zero cloud calls.
             - See [`MODEL_CARD.md`](./MODEL_CARD.md) for full benchmarks and architecture details.
 
             ### Release Assets
             - `sponsorskippernet-chrome-${{ steps.ver.outputs.version }}.zip` — Load unpacked in `chrome://extensions` (Developer mode).
-            - `sponsorskippernet-models-${{ steps.ver.outputs.version }}.tar.gz` / `.zip` — Standalone `v1` ONNX weights for `inference/predict.py`.
+            - `sponsorskippernet-models-${{ steps.ver.outputs.version }}.tar.gz` / `.zip` — Standalone `v1.1` ONNX weights for `inference/predict.py`.
             - `SHA256SUMS.txt` — SHA-256 checksums.
           files: |
             release-assets/sponsorskippernet-chrome-*.zip

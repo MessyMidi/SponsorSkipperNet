@@ -7,7 +7,7 @@
 Local pure-audio temporal segment localization model & browser extension for marking and skipping in-video sponsor segments.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0ea5e9.svg)](LICENSE)
-[![Model: v1 (34.6 MiB)](https://img.shields.io/badge/Model-v1%20(34.6%20MiB)-10b981.svg)](MODEL_CARD.md)
+[![Model: v1.1 (34.6 MiB)](https://img.shields.io/badge/Model-v1.1%20(34.6%20MiB)-10b981.svg)](MODEL_CARD.md)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -31,17 +31,18 @@ All inference runs locally on your device without external APIs or crowdsourced 
 
 ## Models & Benchmarks
 
-Two model variants are currently available:
+Two model tiers are available:
 
-- **`v1-full`**: the original 70-layer SenseVoice Encoder model (`~166 MB`), offering higher accuracy for reference and offline inference.
-- **`v1`** *(bundled by default)*: a lightweight version distilled from `v1-full` (14-layer SenseVoice Encoder in mixed Q4/Q8 `MatMulNBits` + 4-bit head, `34.6 MiB` total weights, `~38 MiB` extension package) designed for local real-time browser inference.
+- **`v1.1`** *(bundled by default)*: our latest lightweight pure-audio model (14-layer SenseVoice Encoder trained with 16.8k-step QAD over 25k videos in mixed Q4/Q8 `MatMulNBits` + Q4-QAT hybrid-soup head, **`34.6 MiB`** total weights, `~38 MiB` extension package) — closing **>80%** of the gap to the 70-layer teacher at the exact same lightweight footprint.
+- **`v1-full`**: the original 70-layer SenseVoice Encoder reference model (`~166 MB`) for offline inference and distillation.
 
-Evaluated on **1,249 unseen-creator videos** (zero creator overlap between training and validation):
+Evaluated on the same frozen **1,249 unseen-creator videos** (zero creator overlap between training and validation):
 
-| Variant | Weight Size | Sponsor Precision / Recall | Segment F1 | Ad-Free FPR | End-Boundary Error |
+| Variant | Weight Size | Sponsor Precision / Recall | Segment F1 (`th=0.85`) | Ad-Free FPR | End-Boundary Error |
 | --- | --- | --- | --- | --- | --- |
-| **`v1`** (default) | `34.6 MiB` | `96.0%` / `79.3%` | `0.8685` | `1.53%` (`0.51%` strict) | `0.98s` (`91.7%` within ±2s) |
-| **`v1-full`** | `~166 MB` | `97.8%` / `85.0%` | `0.9095` | `0.85%` | `0.89s` |
+| **`v1.1`** (default) | `34.6 MiB` | **`96.6%` / `84.2%`** | **`0.8994`** (`0.9022` @0.80) | `2.20%` (**`0.34%`** @0.90) | **`0.72s`** (**`94.5%`** within ±2s) |
+| `v1` (previous) | `34.6 MiB` | `96.0%` / `79.3%` | `0.8685` (`0.8742` @0.80) | `1.53%` (`0.51%` @0.90) | `0.98s` (`91.7%` within ±2s) |
+| **`v1-full`** (70L ref) | `~166 MB` | `97.8%` / `85.0%` | `0.9095` (`@0.88`) | `0.85%` | `0.89s` (`92.9%` within ±2s) |
 
 See [MODEL_CARD.md](MODEL_CARD.md) for full benchmarks, per-category metrics, architecture details, and limitations.
 

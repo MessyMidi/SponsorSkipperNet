@@ -707,7 +707,7 @@ async function initPopup(): Promise<void> {
       btnResetHead.classList.remove("hidden");
       btnResetHead.disabled = false;
     } else {
-      const baseName = info.name?.trim() || "Built-in SponsorSkipperNet v1";
+      const baseName = info.name?.trim() || "Built-in SponsorSkipperNet v1.1";
       customHeadStatus.textContent = sizeStr ? `${baseName} (${sizeStr})` : baseName;
       customHeadStatus.className = "head-status-line";
       btnResetHead.classList.add("hidden");
@@ -1148,7 +1148,7 @@ async function initPopup(): Promise<void> {
       if (!reloadResp?.ok) {
         await clearCustomSponsorHead();
         await sendRuntimeMessage<ReloadSponsorHeadResponse>({ type: "RELOAD_SPONSOR_HEAD" });
-        customHeadStatus.textContent = prevText ?? "Built-in SponsorSkipperNet v1";
+        customHeadStatus.textContent = prevText ?? "Built-in SponsorSkipperNet v1.1";
         await refreshModelInfo();
         showToast(reloadResp?.error || "Invalid custom head; reverted to built-in", "err");
         return;
