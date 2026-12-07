@@ -95,8 +95,18 @@ function isLikelyMediaNetworkRequest(
   }
   if (AUDIO_URL_HINT_REGEX.test(url)) return true;
   if (AUDIO_URL_EXT_REGEX.test(url)) {
-    // Avoid obvious video-only non-ranged assets when MIME is absent
-    if (/video/i.test(url) && !/audio/i.test(url) && !rangeHeader) return false;
+    // Avoid obvious video-only non-ranged container clips (`.mp4`/`.webm`) when MIME is absent.
+    // Check only the pathname (never the hostname, which may contain "video" such as CDN domains)
+    // and never drop DASH/audio extensions like `.m4s`, `.m4a`, `.aac`, `.opus`, `.flac`.
+    try {
+      const pathname = new URL(url, window.location.href).pathname;
+      const isGenericVideoExt = /\.(mp4|webm)$/i.test(pathname);
+      if (isGenericVideoExt && /video/i.test(pathname) && !/audio/i.test(pathname) && !rangeHeader) {
+        return false;
+      }
+    } catch {
+      // Ignore malformed URLs
+    }
     return true;
   }
   return false;

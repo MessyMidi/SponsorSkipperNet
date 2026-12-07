@@ -461,4 +461,80 @@ describe("media-sniffer & live-audio-capture", () => {
     sniffer.retainOnlyMseTrack(2);
     expect(sniffer.getObservedMseTrackIds()).toEqual([2]);
   });
+
+  it("prunes already-encoded MSE fragments while retaining left-overlap neighbors and recovers refreshed signed mirrors", () => {
+    const makeInit = (timescale: number): Uint8Array => {
+      const mdhdPayload = new Uint8Array(24);
+      new DataView(mdhdPayload.buffer).setUint32(12, timescale, false);
+      const ftyp = makeBox("ftyp", new Uint8Array(8));
+      const moov = makeBox("moov", makeBox("trak", makeBox("mdia", makeBox("mdhd", mdhdPayload))));
+      const out = new Uint8Array(ftyp.length + moov.length);
+      out.set(ftyp, 0);
+      out.set(moov, ftyp.length);
+      return out;
+    };
+    const makeFrag = (sec: number, payloadLen = 256): Uint8Array => {
+      const tfdt = new Uint8Array(8);
+      new DataView(tfdt.buffer).setUint32(4, Math.round(sec * 1000), false);
+      const moof = makeBox("moof", makeBox("traf", makeBox("tfdt", tfdt)));
+      const mdat = makeBox("mdat", new Uint8Array(payloadLen));
+      const out = new Uint8Array(moof.length + mdat.length);
+      out.set(moof, 0);
+      out.set(mdat, moof.length);
+      return out;
+    };
+
+    const sniffer = new GenericMediaSniffer();
+    sniffer.recordMseChunk(10, "audio/mp4", makeInit(1000));
+    for (let s = 0; s <= 20; s += 5) {
+      sniffer.recordMseChunk(10, "audio/mp4", makeFrag(s));
+    }
+    const track = sniffer.getPrimaryMseTrack()!;
+    expect(track.fragments.map((f) => f.startSec)).toEqual([0, 5, 10, 15, 20]);
+    const bytesBefore = track.totalBytes;
+
+    // Mark 0, 5, 10, 15, 20 encoded -> prunes 0..15 while keeping 20s as trailing left-overlap
+    const encoded = new Set([0, 50, 100, 150, 200]);
+    const removed = sniffer.pruneEncodedMseFragments(10, encoded);
+    expect(removed).toBe(4);
+    expect(track.fragments.map((f) => f.startSec)).toEqual([20]);
+    expect(track.totalBytes).toBeLessThan(bytesBefore);
+
+    // If an unencoded fragment exists after an encoded one, keep its immediate left neighbor too
+    sniffer.recordMseChunk(10, "audio/mp4", makeFrag(25));
+    sniffer.recordMseChunk(10, "audio/mp4", makeFrag(30));
+    const removed2 = sniffer.pruneEncodedMseFragments(10, encoded);
+    expect(removed2).toBe(0);
+    expect(track.fragments.map((f) => f.startSec)).toEqual([20, 25, 30]);
+
+    // Refreshed signed URL on the same CDN host clears prior failedAt and reports isNewMirror=true
+    const first = sniffer.recordNetworkAudio({
+      url: "https://upos-sz.example.com/upgcxcode/123456-1-30280.m4s?deadline=100&sig=old",
+      contentType: "application/octet-stream",
+      requestRange: "bytes=0-1023",
+      contentRange: "bytes 0-1023/6000000",
+      contentLength: 1024,
+      acceptRanges: "bytes",
+      status: 206,
+      observedAt: 1000,
+    });
+    expect(first.isNewGroup).toBe(true);
+    expect(first.isNewMirror).toBe(true);
+
+    sniffer.markMirrorFailed(first.signature, "https://upos-sz.example.com/upgcxcode/123456-1-30280.m4s?deadline=100&sig=old");
+
+    const refreshed = sniffer.recordNetworkAudio({
+      url: "https://upos-sz.example.com/upgcxcode/123456-1-30280.m4s?deadline=200&sig=new",
+      contentType: "application/octet-stream",
+      requestRange: "bytes=1024-2047",
+      contentRange: "bytes 1024-2047/6000000",
+      contentLength: 1024,
+      acceptRanges: "bytes",
+      status: 206,
+      observedAt: 2000,
+    });
+    expect(refreshed.isNewGroup).toBe(false);
+    expect(refreshed.isNewMirror).toBe(true);
+    expect(sniffer.getMirrorUrlsForTrack(first.signature)[0]).toContain("sig=new");
+  });
 });

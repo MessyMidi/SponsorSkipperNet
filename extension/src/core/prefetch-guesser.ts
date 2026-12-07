@@ -206,12 +206,14 @@ export function planSidxPrefetchBatches(
   fromSec = 0,
   targetBatchSec = 60,
   maxBatches = 8,
-  overlapEntries = 0
+  overlapEntries = 0,
+  maxBatchBytes = 8 * 1024 * 1024
 ): ByteRangeSlice[] {
   const mediaEntries = sidx.entries.filter((e) => e.referenceType === 0 && e.endSec > fromSec);
   if (mediaEntries.length === 0) return [];
 
   const pad = Math.max(0, Math.floor(overlapEntries));
+  const byteCap = Number.isFinite(maxBatchBytes) && maxBatchBytes > 0 ? maxBatchBytes : Infinity;
   const batches: ByteRangeSlice[] = [];
   let i = 0;
   while (i < mediaEntries.length && batches.length < maxBatches) {
@@ -222,6 +224,7 @@ export function planSidxPrefetchBatches(
       const next = mediaEntries[j + 1];
       if (next.byteStart !== last.byteEnd + 1) break;
       if (next.startSec - first.startSec >= targetBatchSec) break;
+      if (next.byteEnd - first.byteStart + 1 > byteCap) break;
       last = next;
       j++;
     }

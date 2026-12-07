@@ -98,6 +98,7 @@ import { PlayerUI } from "./player-ui";
 import { SkipController } from "./skip-controller";
 
 const BATCH_DURATION_SEC = 60;
+const MAX_SIDX_BATCH_BYTES = 8 * 1024 * 1024;
 const BATCH_OVERLAP_FRAGMENTS = 1;
 const MAX_ISLAND_BRIDGE_GAP_SEC = 2;
 const MIN_STREAMING_ISLAND_SEC = 120; // Require >=2m context before mid-scan head predictions
@@ -107,9 +108,11 @@ const SIDX_PROBE_BYTES = 65536;
 const MAX_SIDX_BATCHES = 240;
 const MAX_SIDX_HEADER_BYTES = 2 * 1024 * 1024;
 const URL_CHANGE_DEBOUNCE_MS = 450;
-const MAX_SLICE_RETRY_ATTEMPTS = 2;
+const MAX_SLICE_RETRY_ATTEMPTS = 3;
+const MAX_CONSECUTIVE_SLICE_FAILURES = 4;
 const TIER1_GAP_RETRY_COOLDOWN_MS = 15_000;
-const MAX_TIER1_GAP_RETRIES = 2;
+const MAX_TIER1_GAP_RETRIES = 3;
+const TIER1_AUTO_GAP_RETRY_DELAYS_MS = [5_000, 15_000, 30_000];
 
 interface FetchedMediaBytes {
   ok: boolean;
@@ -417,6 +420,24 @@ async function fetchMediaBytes(
         };
       }
 
+      const contentEncoding = (resp.headers.get("content-encoding") ?? "").trim().toLowerCase();
+      const hasIdentityEncoding = !contentEncoding || contentEncoding === "identity";
+      if (hasIdentityEncoding && contentLength > 0 && readRes.bytes.byteLength < contentLength) {
+        return {
+          networkError: false,
+          timedOut: false,
+          result: {
+            ok: false,
+            status: resp.status,
+            usedQueryRange,
+            contentType,
+            contentRange,
+            contentLength: readRes.bytes.byteLength,
+            error: `Truncated response (${readRes.bytes.byteLength} < ${contentLength})`,
+          },
+        };
+      }
+
       return {
         networkError: false,
         timedOut: false,
@@ -706,6 +727,7 @@ function bootstrap(): void {
   let pendingPlayListenerFn: (() => void) | null = null;
   let mseFlushTimer: number | null = null;
   let upgradePrefetchTimer: number | null = null;
+  let gapRetryTimer: number | null = null;
   let mseEncodedFragStarts = new Set<number>();
   let activeMseTrackId: number | null = null;
   let mediaPollTimer: number | null = null;
@@ -808,6 +830,13 @@ function bootstrap(): void {
     }
   }
 
+  function clearGapRetryTimer(): void {
+    if (gapRetryTimer !== null) {
+      window.clearTimeout(gapRetryTimer);
+      gapRetryTimer = null;
+    }
+  }
+
   function cancelActiveRun(): { gen: number; signal: AbortSignal } {
     generation += 1;
     activeAbortController?.abort();
@@ -815,6 +844,7 @@ function bootstrap(): void {
     stopLiveCapture();
     clearMseFlushTimer();
     clearUpgradePrefetchTimer();
+    clearGapRetryTimer();
     skipController.setPlaybackMonitor(null);
     isPrefetchRunning = false;
     isMseFlushRunning = false;
@@ -975,6 +1005,7 @@ function bootstrap(): void {
     stopLiveCapture();
     clearMseFlushTimer();
     clearUpgradePrefetchTimer();
+    clearGapRetryTimer();
     isPrefetchRunning = false;
     isMseFlushRunning = false;
     reportStatus({
@@ -999,7 +1030,7 @@ function bootstrap(): void {
     if (isStale(params.gen, params.signal) || !currentMedia) return false;
     const totalDuration = Math.max(getEffectiveDuration(), params.keepStartSec + 1);
 
-    const encResp = await sendRuntimeMessage<EncodeAudioBatchResponse>({
+    const encPayload = {
       type: "ENCODE_AUDIO_BATCH",
       mediaKey: currentMediaKey,
       audioBase64: params.audioBase64,
@@ -1010,8 +1041,16 @@ function bootstrap(): void {
       keepEndSec: params.keepEndSec,
       totalDuration,
       backendPreference: currentSettings.inferenceBackend,
-    });
+    };
+    let encResp = await sendRuntimeMessage<EncodeAudioBatchResponse>(encPayload);
     if (isStale(params.gen, params.signal)) return false;
+    // Retry once if the MV3 service worker / offscreen IPC port briefly dropped
+    if (!encResp) {
+      await sleepAbortable(400, params.signal);
+      if (isStale(params.gen, params.signal)) return false;
+      encResp = await sendRuntimeMessage<EncodeAudioBatchResponse>(encPayload);
+      if (isStale(params.gen, params.signal)) return false;
+    }
     if (!encResp?.ok) {
       const errMsg = encResp?.error || "Local audio encoding failed";
       if (isFatalModelErrorMessage(errMsg)) {
@@ -1161,6 +1200,7 @@ function bootstrap(): void {
 
     let batchesProcessed = 0;
     let batchesSincePredict = 0;
+    let failedBatches = 0;
 
     while (remaining.size > 0) {
       if (isStale(gen, signal)) return;
@@ -1180,24 +1220,33 @@ function bootstrap(): void {
         message: buildScanningMessage(dur),
       });
 
-      const isFinalPass = !isPartialStream && remaining.size === 0;
+      const isFinalPass = !isPartialStream && remaining.size === 0 && failedBatches === 0;
       const nearPlayback =
         playhead >= item.coreStartSec - 15 && playhead <= item.coreEndSec + 90;
       const shouldPredictNow =
         isFinalPass || batchesProcessed <= 2 || batchesSincePredict >= 3 || nearPlayback;
       if (shouldPredictNow) batchesSincePredict = 0;
 
-      const ok = await encodeAndPredictSlice({
-        gen,
-        signal,
-        audioBase64: uint8ArrayToBase64(new Uint8Array(b.buffer)),
-        decodeStartSec: b.decodeStartSec,
-        keepStartSec: b.keepStartSec,
-        keepEndSec: Number.isFinite(b.keepEndSec) ? b.keepEndSec : null,
-        isFinalPass,
-        runHeadPredict: shouldPredictNow,
-      });
-      if (!ok || isStale(gen, signal)) return;
+      try {
+        const ok = await encodeAndPredictSlice({
+          gen,
+          signal,
+          audioBase64: uint8ArrayToBase64(new Uint8Array(b.buffer)),
+          decodeStartSec: b.decodeStartSec,
+          keepStartSec: b.keepStartSec,
+          keepEndSec: Number.isFinite(b.keepEndSec) ? b.keepEndSec : null,
+          isFinalPass,
+          runHeadPredict: shouldPredictNow,
+        });
+        if (!ok || isStale(gen, signal)) return;
+      } catch (err) {
+        if (err instanceof FatalInferenceError) throw err;
+        if (isStale(gen, signal)) return;
+        failedBatches += 1;
+        if (failedBatches >= MAX_CONSECUTIVE_SLICE_FAILURES) {
+          throw err;
+        }
+      }
     }
   }
 
@@ -1278,7 +1327,8 @@ function bootstrap(): void {
       0,
       BATCH_DURATION_SEC,
       MAX_SIDX_BATCHES,
-      BATCH_OVERLAP_FRAGMENTS
+      BATCH_OVERLAP_FRAGMENTS,
+      MAX_SIDX_BATCH_BYTES
     );
     if (batches.length === 0) return false;
 
@@ -1307,15 +1357,27 @@ function bootstrap(): void {
     let consecutiveSliceFailures = 0;
     let batchesProcessed = 0;
     let batchesSincePredict = 0;
+    let retryRound = 0;
     const batchAttempts = new Map<number, number>();
     const deferredRetries = new Set<number>();
+    const permanentlyFailed = new Set<number>();
 
     while (remaining.size > 0 || deferredRetries.size > 0) {
       if (isStale(params.gen, params.signal)) return false;
 
       if (remaining.size === 0 && deferredRetries.size > 0) {
-        await sleepAbortable(800, params.signal);
+        retryRound += 1;
+        const backoffMs = Math.min(3_000, 1_200 * retryRound);
+        await sleepAbortable(backoffMs, params.signal);
         if (isStale(params.gen, params.signal)) return false;
+        // Refresh active mirror URL in case the player observed a newer signed CDN URL
+        if (params.signature) {
+          const freshMirrors = sniffer.getMirrorUrlsForTrack(params.signature);
+          if (freshMirrors.length > 0) {
+            activeUrl = freshMirrors[0];
+          }
+        }
+        consecutiveSliceFailures = 0;
         for (const retryIdx of deferredRetries) {
           const b = batches[retryIdx];
           const cStart = b.coreStartSec ?? b.estimatedStartSec ?? 0;
@@ -1345,12 +1407,17 @@ function bootstrap(): void {
         message: buildScanningMessage(dur),
       });
 
+      const expectedSliceBytes = Math.max(0, sl.byteEnd - sl.byteStart + 1);
+      const sliceMaxBytes = Math.min(
+        DIRECT_FETCH_MAX_BYTES,
+        Math.max(12 * 1024 * 1024, expectedSliceBytes + 1024 * 1024)
+      );
       const { resp, usedUrl } = await fetchRangeWithMirrorFailover({
         signature: params.signature,
         primaryUrl: activeUrl,
         rangeHeader: sl.rangeHeader,
         preferQueryRange: params.preferQueryRange,
-        maxBytes: 12 * 1024 * 1024,
+        maxBytes: sliceMaxBytes,
         signal: params.signal,
       });
       if (isStale(params.gen, params.signal)) return false;
@@ -1361,8 +1428,10 @@ function bootstrap(): void {
         batchAttempts.set(batchIdx, attempts);
         if (attempts < MAX_SLICE_RETRY_ATTEMPTS) {
           deferredRetries.add(batchIdx);
+        } else {
+          permanentlyFailed.add(batchIdx);
         }
-        if (consecutiveSliceFailures >= 3) {
+        if (consecutiveSliceFailures >= MAX_CONSECUTIVE_SLICE_FAILURES) {
           break;
         }
         continue;
@@ -1402,24 +1471,41 @@ function bootstrap(): void {
         }
       }
 
-      const isFinalPass = remaining.size === 0 && deferredRetries.size === 0;
+      const isFinalPass =
+        remaining.size === 0 && deferredRetries.size === 0 && permanentlyFailed.size === 0;
       const coreEnd = keepEndSec ?? sl.coreEndSec ?? keepStartSec + BATCH_DURATION_SEC;
       const nearPlayback = playhead >= keepStartSec - 15 && playhead <= coreEnd + 90;
       const shouldPredictNow =
         isFinalPass || batchesProcessed <= 2 || batchesSincePredict >= 3 || nearPlayback;
       if (shouldPredictNow) batchesSincePredict = 0;
 
-      const ok = await encodeAndPredictSlice({
-        gen: params.gen,
-        signal: params.signal,
-        audioBase64: uint8ArrayToBase64(combined),
-        decodeStartSec,
-        keepStartSec,
-        keepEndSec,
-        isFinalPass,
-        runHeadPredict: shouldPredictNow,
-      });
-      if (!ok || isStale(params.gen, params.signal)) return false;
+      try {
+        const ok = await encodeAndPredictSlice({
+          gen: params.gen,
+          signal: params.signal,
+          audioBase64: uint8ArrayToBase64(combined),
+          decodeStartSec,
+          keepStartSec,
+          keepEndSec,
+          isFinalPass,
+          runHeadPredict: shouldPredictNow,
+        });
+        if (!ok || isStale(params.gen, params.signal)) return false;
+      } catch (err) {
+        if (err instanceof FatalInferenceError) throw err;
+        if (isStale(params.gen, params.signal)) return false;
+        consecutiveSliceFailures += 1;
+        const attempts = (batchAttempts.get(batchIdx) ?? 0) + 1;
+        batchAttempts.set(batchIdx, attempts);
+        if (attempts < MAX_SLICE_RETRY_ATTEMPTS) {
+          deferredRetries.add(batchIdx);
+        } else {
+          permanentlyFailed.add(batchIdx);
+        }
+        if (consecutiveSliceFailures >= MAX_CONSECUTIVE_SLICE_FAILURES) {
+          break;
+        }
+      }
     }
 
     return scannedRanges.length > 0;
@@ -1444,7 +1530,8 @@ function bootstrap(): void {
       0,
       BATCH_DURATION_SEC,
       MAX_SIDX_BATCHES,
-      BATCH_OVERLAP_FRAGMENTS
+      BATCH_OVERLAP_FRAGMENTS,
+      MAX_SIDX_BATCH_BYTES
     );
     if (batches.length === 0) return false;
 
@@ -1470,15 +1557,26 @@ function bootstrap(): void {
     let consecutiveSliceFailures = 0;
     let batchesProcessed = 0;
     let batchesSincePredict = 0;
+    let retryRound = 0;
     const batchAttempts = new Map<number, number>();
     const deferredRetries = new Set<number>();
+    const permanentlyFailed = new Set<number>();
 
     while (remaining.size > 0 || deferredRetries.size > 0) {
       if (isStale(params.gen, params.signal)) return false;
 
       if (remaining.size === 0 && deferredRetries.size > 0) {
-        await sleepAbortable(800, params.signal);
+        retryRound += 1;
+        const backoffMs = Math.min(3_000, 1_200 * retryRound);
+        await sleepAbortable(backoffMs, params.signal);
         if (isStale(params.gen, params.signal)) return false;
+        if (params.signature) {
+          const freshMirrors = sniffer.getMirrorUrlsForTrack(params.signature);
+          if (freshMirrors.length > 0) {
+            activeUrl = freshMirrors[0];
+          }
+        }
+        consecutiveSliceFailures = 0;
         for (const retryIdx of deferredRetries) {
           const b = batches[retryIdx];
           const cStart = b.coreStartSec ?? b.estimatedStartSec ?? 0;
@@ -1508,12 +1606,17 @@ function bootstrap(): void {
         message: buildScanningMessage(dur),
       });
 
+      const expectedSliceBytes = Math.max(0, sl.byteEnd - sl.byteStart + 1);
+      const sliceMaxBytes = Math.min(
+        DIRECT_FETCH_MAX_BYTES,
+        Math.max(12 * 1024 * 1024, expectedSliceBytes + 1024 * 1024)
+      );
       const { resp, usedUrl } = await fetchRangeWithMirrorFailover({
         signature: params.signature,
         primaryUrl: activeUrl,
         rangeHeader: sl.rangeHeader,
         preferQueryRange: params.preferQueryRange,
-        maxBytes: 12 * 1024 * 1024,
+        maxBytes: sliceMaxBytes,
         signal: params.signal,
       });
       if (isStale(params.gen, params.signal)) return false;
@@ -1524,8 +1627,10 @@ function bootstrap(): void {
         batchAttempts.set(batchIdx, attempts);
         if (attempts < MAX_SLICE_RETRY_ATTEMPTS) {
           deferredRetries.add(batchIdx);
+        } else {
+          permanentlyFailed.add(batchIdx);
         }
-        if (consecutiveSliceFailures >= 3) {
+        if (consecutiveSliceFailures >= MAX_CONSECUTIVE_SLICE_FAILURES) {
           break;
         }
         continue;
@@ -1537,7 +1642,7 @@ function bootstrap(): void {
       const { clusters } = extractWebmClusters(resp.bytes, params.timestampScaleNs, true);
       if (clusters.length === 0) {
         consecutiveSliceFailures += 1;
-        if (consecutiveSliceFailures >= 3) break;
+        if (consecutiveSliceFailures >= MAX_CONSECUTIVE_SLICE_FAILURES) break;
         continue;
       }
 
@@ -1549,24 +1654,41 @@ function bootstrap(): void {
       const isLastChronological = batchIdx === batches.length - 1;
       const keepEndSec = isLastChronological ? null : (sl.coreEndSec ?? null);
 
-      const isFinalPass = remaining.size === 0 && deferredRetries.size === 0;
+      const isFinalPass =
+        remaining.size === 0 && deferredRetries.size === 0 && permanentlyFailed.size === 0;
       const coreEnd = keepEndSec ?? sl.coreEndSec ?? keepStartSec + BATCH_DURATION_SEC;
       const nearPlayback = playhead >= keepStartSec - 15 && playhead <= coreEnd + 90;
       const shouldPredictNow =
         isFinalPass || batchesProcessed <= 2 || batchesSincePredict >= 3 || nearPlayback;
       if (shouldPredictNow) batchesSincePredict = 0;
 
-      const ok = await encodeAndPredictSlice({
-        gen: params.gen,
-        signal: params.signal,
-        audioBase64: uint8ArrayToBase64(new Uint8Array(assembled.buffer)),
-        decodeStartSec,
-        keepStartSec,
-        keepEndSec,
-        isFinalPass,
-        runHeadPredict: shouldPredictNow,
-      });
-      if (!ok || isStale(params.gen, params.signal)) return false;
+      try {
+        const ok = await encodeAndPredictSlice({
+          gen: params.gen,
+          signal: params.signal,
+          audioBase64: uint8ArrayToBase64(new Uint8Array(assembled.buffer)),
+          decodeStartSec,
+          keepStartSec,
+          keepEndSec,
+          isFinalPass,
+          runHeadPredict: shouldPredictNow,
+        });
+        if (!ok || isStale(params.gen, params.signal)) return false;
+      } catch (err) {
+        if (err instanceof FatalInferenceError) throw err;
+        if (isStale(params.gen, params.signal)) return false;
+        consecutiveSliceFailures += 1;
+        const attempts = (batchAttempts.get(batchIdx) ?? 0) + 1;
+        batchAttempts.set(batchIdx, attempts);
+        if (attempts < MAX_SLICE_RETRY_ATTEMPTS) {
+          deferredRetries.add(batchIdx);
+        } else {
+          permanentlyFailed.add(batchIdx);
+        }
+        if (consecutiveSliceFailures >= MAX_CONSECUTIVE_SLICE_FAILURES) {
+          break;
+        }
+      }
     }
 
     return scannedRanges.length > 0;
@@ -1757,11 +1879,12 @@ function bootstrap(): void {
             }
             try {
               await processFmp4Buffer(fullBuf, gen, signal);
-              if (scannedRanges.length > 0) return true;
+              if (isFullMediaCovered(scannedRanges, getEffectiveDuration())) return true;
             } catch (err) {
               if (err instanceof FatalInferenceError) throw err;
             }
-            continue;
+            // If full GET was incomplete or left unscanned ranges, fall through to Strategy A
+            // (sidx / WebM Cues / byte-range) to recover the remaining segments.
           }
         }
 
@@ -2162,7 +2285,7 @@ function bootstrap(): void {
         }
       }
 
-      return false;
+      return scannedRanges.length > 0;
     } finally {
       isPrefetchRunning = false;
     }
@@ -2175,7 +2298,7 @@ function bootstrap(): void {
    */
   async function flushMseCapturedFragments(gen: number, signal: AbortSignal): Promise<boolean> {
     if (isPrefetchRunning || isMseFlushRunning || fatalErrorEncountered) {
-      if (isMseFlushRunning) mseFlushPending = true;
+      mseFlushPending = true;
       return false;
     }
     const track = sniffer.getPrimaryMseTrack();
@@ -2185,13 +2308,32 @@ function bootstrap(): void {
       mseEncodedFragStarts.clear();
     }
 
-    const allFrags = track.fragments;
+    // Snapshot fragments before awaiting async IPC so concurrent appends/evictions never shift indices
+    const allFrags = [...track.fragments];
     const freshIndices: number[] = [];
+    let markedAlreadyCovered = false;
     for (let i = 0; i < allFrags.length; i++) {
       const bucket = Math.round(allFrags[i].startSec * 10);
-      if (!mseEncodedFragStarts.has(bucket)) {
-        freshIndices.push(i);
+      if (mseEncodedFragStarts.has(bucket)) continue;
+
+      if (scannedRanges.length > 0) {
+        const fragStart = allFrags[i].startSec;
+        const fragEnd =
+          i + 1 < allFrags.length && allFrags[i + 1].startSec - fragStart <= 15.0
+            ? allFrags[i + 1].startSec
+            : fragStart + 4.0;
+        const missing = subtractCoveredRanges({ start: fragStart, end: fragEnd }, scannedRanges, 2.0);
+        if (missing.length === 0) {
+          mseEncodedFragStarts.add(bucket);
+          markedAlreadyCovered = true;
+          continue;
+        }
       }
+
+      freshIndices.push(i);
+    }
+    if (markedAlreadyCovered) {
+      sniffer.pruneEncodedMseFragments(track.sourceBufferId, mseEncodedFragStarts);
     }
     if (freshIndices.length === 0) return false;
 
@@ -2244,10 +2386,6 @@ function bootstrap(): void {
         const assembled = assembleMseAudioWindow(track, selectedFrags);
         if (!assembled) continue;
 
-        for (const idx of run.indices) {
-          mseEncodedFragStarts.add(Math.round(allFrags[idx].startSec * 10));
-        }
-
         if (assembled.format === "webm") {
           // For WebM, `assembleMseAudioWindow` already rebased Cluster timestamps to 0 and
           // returned the true `decodeStartSec`. Encode directly (or in 60s chunks if huge).
@@ -2263,6 +2401,9 @@ function bootstrap(): void {
               runHeadPredict: true,
             });
             if (!ok || isStale(gen, signal)) return false;
+            for (const idx of run.indices) {
+              mseEncodedFragStarts.add(Math.round(allFrags[idx].startSec * 10));
+            }
           } else {
             // Re-slice large MSE WebM run in ~60s windows using original timestamps
             const chunkSize = 6;
@@ -2292,21 +2433,42 @@ function bootstrap(): void {
                 runHeadPredict: true,
               });
               if (!ok || isStale(gen, signal)) return false;
+              for (let k = s; k < Math.min(run.indices.length, s + chunkSize); k++) {
+                mseEncodedFragStarts.add(Math.round(allFrags[run.indices[k]].startSec * 10));
+              }
             }
           }
         } else {
           await processFmp4Buffer(assembled.buffer, gen, signal, coreStartSec, true);
+          if (isStale(gen, signal)) return false;
+          for (const idx of run.indices) {
+            mseEncodedFragStarts.add(Math.round(allFrags[idx].startSec * 10));
+          }
         }
+        sniffer.pruneEncodedMseFragments(track.sourceBufferId, mseEncodedFragStarts);
         processedAny = true;
       }
 
       if (isStale(gen, signal)) return false;
       const dur = getEffectiveDuration();
-      reportStatus({
-        phase: isFullMediaCovered(scannedRanges, dur) ? "ready" : "scanning_local",
-        progress: computeScanProgress(dur),
-        message: buildReadyMessage(dur, false),
-      });
+      if (isFullMediaCovered(scannedRanges, dur)) {
+        // Run a final unconstrained head pass so frontier-guarded edge segments are finalized
+        if (filledMask) {
+          await repredictFromMemory(gen);
+          if (isStale(gen, signal)) return false;
+        }
+        reportStatus({
+          phase: "ready",
+          progress: 100,
+          message: buildReadyMessage(dur, false),
+        });
+      } else {
+        reportStatus({
+          phase: "scanning_local",
+          progress: computeScanProgress(dur),
+          message: buildReadyMessage(dur, false),
+        });
+      }
       return processedAny;
     } catch (err) {
       if (err instanceof FatalInferenceError) {
@@ -2414,6 +2576,52 @@ function bootstrap(): void {
   }
 
   /**
+   * Schedule an autonomous bounded background retry for Tier 1 gap-filling when a partial scan
+   * exited with unscanned ranges (works even while playback is paused with no new network events).
+   */
+  function scheduleGapRetryIfNeeded(genSnap: number, sigSnap: AbortSignal): void {
+    if (
+      !isEnabledForCurrentPage(currentSettings) ||
+      !currentSettings.speculativePrefetch ||
+      !currentMediaEl ||
+      !currentMedia ||
+      fatalErrorEncountered ||
+      isStale(genSnap, sigSnap) ||
+      gapRetryTimer !== null ||
+      tier1GapRetries >= MAX_TIER1_GAP_RETRIES
+    ) {
+      return;
+    }
+    if (isFullMediaCovered(scannedRanges, getEffectiveDuration())) {
+      return;
+    }
+    const directSrc = currentMediaEl.currentSrc || currentMediaEl.src || "";
+    const hasDirectHttp = directSrc.startsWith("http://") || directSrc.startsWith("https://");
+    if (!hasDirectHttp && sniffer.getRankedAudioCandidates().length === 0) {
+      return;
+    }
+
+    const delayMs =
+      TIER1_AUTO_GAP_RETRY_DELAYS_MS[
+        Math.min(tier1GapRetries, TIER1_AUTO_GAP_RETRY_DELAYS_MS.length - 1)
+      ];
+    gapRetryTimer = window.setTimeout(() => {
+      gapRetryTimer = null;
+      if (
+        isStale(genSnap, sigSnap) ||
+        !currentMediaEl ||
+        isPrefetchRunning ||
+        fatalErrorEncountered ||
+        isFullMediaCovered(scannedRanges, getEffectiveDuration())
+      ) {
+        return;
+      }
+      tier1GapRetries += 1;
+      scheduleTier1Upgrade(genSnap, sigSnap);
+    }, delayMs);
+  }
+
+  /**
    * Automatically upgrade to Tier 1 full-media prefetch when a new network audio URL is
    * discovered after initial page load (e.g., lazy-loaded player or deferred playback).
    */
@@ -2432,6 +2640,7 @@ function bootstrap(): void {
       return;
     }
 
+    clearGapRetryTimer();
     clearUpgradePrefetchTimer();
     upgradePrefetchTimer = window.setTimeout(() => {
       upgradePrefetchTimer = null;
@@ -2442,28 +2651,42 @@ function bootstrap(): void {
 
       stopLiveCapture();
       void trySpeculativePrefetch(currentMediaEl, genSnap, sigSnap)
-        .then((ok) => {
+        .then(async (ok) => {
           if (isStale(genSnap, sigSnap)) return;
           const dur = getEffectiveDuration();
-          if (ok && isFullMediaCovered(scannedRanges, dur)) {
+          if (isFullMediaCovered(scannedRanges, dur)) {
             reportStatus({
               phase: "ready",
               progress: 100,
               message: buildReadyMessage(dur, false),
             });
-          } else if (ok) {
+            return;
+          }
+          // Flush any MSE chunks that arrived while Tier 1 was running
+          if (mseFlushPending || sniffer.getPrimaryMseTrack()?.fragments.length) {
+            await flushMseCapturedFragments(genSnap, sigSnap).catch(() => false);
+            if (isStale(genSnap, sigSnap)) return;
+            if (isFullMediaCovered(scannedRanges, getEffectiveDuration())) {
+              return;
+            }
+          }
+          if (ok) {
+            const durAfter = getEffectiveDuration();
             reportStatus({
-              phase: "ready",
-              progress: computeScanProgress(dur),
-              message: buildReadyMessage(dur, false),
+              phase: "scanning_local",
+              progress: computeScanProgress(durAfter),
+              message: buildReadyMessage(durAfter, false),
             });
           }
+          scheduleGapRetryIfNeeded(genSnap, sigSnap);
         })
         .catch((err) => {
           if (isStale(genSnap, sigSnap)) return;
           if (err instanceof FatalInferenceError) {
             reportFatalInferenceError(err.message);
+            return;
           }
+          scheduleGapRetryIfNeeded(genSnap, sigSnap);
         });
     }, 350);
   }
@@ -2893,6 +3116,7 @@ function bootstrap(): void {
           progress: computeScanProgress(durNow),
           message: buildReadyMessage(durNow, false),
         });
+        scheduleGapRetryIfNeeded(gen, signal);
         return;
       }
 
@@ -3023,11 +3247,10 @@ function bootstrap(): void {
         res.addedFragments > 0 &&
         currentMedia &&
         activeAbortController &&
-        !isPrefetchRunning &&
         !fatalErrorEncountered &&
         !isFullMediaCovered(scannedRanges, getEffectiveDuration())
       ) {
-        if (isMseFlushRunning) {
+        if (isPrefetchRunning || isMseFlushRunning) {
           mseFlushPending = true;
         } else {
           clearMseFlushTimer();

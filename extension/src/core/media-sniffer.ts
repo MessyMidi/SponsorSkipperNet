@@ -390,6 +390,27 @@ function peekBoxType(bytes: Uint8Array, offset = 0): string {
   );
 }
 
+function appendMseFragmentRolling(
+  track: MseAudioTrackBuffer,
+  startSec: number,
+  bytes: Uint8Array
+): boolean {
+  const duplicate = track.fragments.some((f) => Math.abs(f.startSec - startSec) < 0.05);
+  if (duplicate) return false;
+  if (bytes.byteLength > MAX_TRACK_BYTES) return false;
+
+  // Truly rolling memory bound: evict oldest fragments when full so long or high-bitrate
+  // (e.g. lossless FLAC) streams never stop accepting incoming MSE fragments mid-video.
+  while (track.fragments.length > 0 && track.totalBytes + bytes.byteLength > MAX_TRACK_BYTES) {
+    const evicted = track.fragments.shift()!;
+    track.totalBytes = Math.max(0, track.totalBytes - evicted.bytes.byteLength);
+  }
+
+  track.fragments.push({ startSec, bytes });
+  track.totalBytes += bytes.byteLength;
+  return true;
+}
+
 function ingestMseWebmChunk(
   track: MseAudioTrackBuffer,
   chunkBytes: Uint8Array
@@ -437,10 +458,7 @@ function ingestMseWebmChunk(
   const { clusters, consumedEnd } = extractWebmClusters(work, track.timestampScaleNs, false);
   let added = 0;
   for (const c of clusters) {
-    const duplicate = track.fragments.some((f) => Math.abs(f.startSec - c.startSec) < 0.05);
-    if (!duplicate && track.totalBytes + c.bytes.byteLength <= MAX_TRACK_BYTES) {
-      track.fragments.push({ startSec: c.startSec, bytes: c.bytes });
-      track.totalBytes += c.bytes.byteLength;
+    if (appendMseFragmentRolling(track, c.startSec, c.bytes)) {
       added++;
     }
   }
@@ -582,11 +600,8 @@ export function ingestMseAudioChunk(
         boxes[i + 1].offset + boxes[i + 1].size
       );
 
-      // Deduplicate fragments by timestamp (within 50ms)
-      const duplicate = track.fragments.some((f) => Math.abs(f.startSec - startSec) < 0.05);
-      if (!duplicate && track.totalBytes + fragSlice.byteLength <= MAX_TRACK_BYTES) {
-        track.fragments.push({ startSec, bytes: fragSlice });
-        track.totalBytes += fragSlice.byteLength;
+      // Deduplicate fragments by timestamp (within 50ms) with rolling memory eviction
+      if (appendMseFragmentRolling(track, startSec, fragSlice)) {
         added++;
       }
     }
@@ -757,12 +772,17 @@ export class GenericMediaSniffer {
     }
 
     const prevMirror = group.mirrors.get(mirrorKey);
-    const isNewMirror = !prevMirror;
+    const mirrorUrlChanged = Boolean(prevMirror && prevMirror.url !== cleanUrl);
+    const isHealthyObservation = stream.status >= 200 && stream.status < 400;
+    const recoveredFromFailure = Boolean(
+      prevMirror && prevMirror.failedAt > 0 && isHealthyObservation
+    );
+    const isNewMirror = !prevMirror || mirrorUrlChanged || recoveredFromFailure;
     group.mirrors.set(mirrorKey, {
       url: cleanUrl,
       observedAt: stream.observedAt,
       hasContentRange: Boolean(stream.contentRange) || Boolean(prevMirror?.hasContentRange),
-      failedAt: prevMirror?.failedAt ?? 0,
+      failedAt: isHealthyObservation ? 0 : (prevMirror?.failedAt ?? 0),
     });
 
     return { signature, isNewGroup, isNewMirror };
@@ -991,5 +1011,44 @@ export class GenericMediaSniffer {
         this.mseTracks.delete(id);
       }
     }
+  }
+
+  /**
+   * Release already-encoded MSE fragments to keep memory bounded while preserving
+   * any unencoded fragments plus the 1 immediate left-overlap neighbor for upcoming runs.
+   */
+  public pruneEncodedMseFragments(
+    sourceBufferId: number,
+    encodedStartBuckets: ReadonlySet<number>
+  ): number {
+    const track = this.mseTracks.get(sourceBufferId);
+    if (!track || track.fragments.length <= 1) return 0;
+
+    const frags = track.fragments;
+    const kept: CapturedMseFragment[] = [];
+    let removed = 0;
+
+    for (let i = 0; i < frags.length; i++) {
+      const bucket = Math.round(frags[i].startSec * 10);
+      const isEncoded = encodedStartBuckets.has(bucket);
+      const isLast = i === frags.length - 1;
+      const nextIsUnencoded =
+        i + 1 < frags.length && !encodedStartBuckets.has(Math.round(frags[i + 1].startSec * 10));
+
+      if (!isEncoded || isLast || nextIsUnencoded) {
+        kept.push(frags[i]);
+      } else {
+        removed++;
+      }
+    }
+
+    if (removed > 0) {
+      track.fragments = kept;
+      let bytes = 0;
+      for (const f of kept) bytes += f.bytes.byteLength;
+      for (const c of track.rawChunks) bytes += c.byteLength;
+      track.totalBytes = bytes;
+    }
+    return removed;
   }
 }

@@ -125,6 +125,14 @@ describe("prefetch-guesser (Strategy A sidx/range + Strategy B sequential URLs +
     expect(overlapBatches[1].coreByteOffsetInSlice).toBe(42_000);
     expect(overlapBatches[1].hasRightOverlap).toBe(false);
 
+    // Byte-size cap splits high-bitrate batches (e.g. Hi-Res FLAC) before exceeding maxBatchBytes
+    const cappedBatches = planSidxPrefetchBatches(parsedV0!, 0, 60, 8, 0, 90_000);
+    expect(cappedBatches).toHaveLength(2);
+    expect(cappedBatches[0].coreStartSec).toBe(0);
+    expect(cappedBatches[0].coreEndSec).toBe(20);
+    expect(cappedBatches[1].coreStartSec).toBe(20);
+    expect(cappedBatches[1].coreEndSec).toBe(40);
+
     // Version 1 (64-bit EPT/firstOffset)
     const bufV1 = buildSyntheticSidxBuffer({
       version: 1,

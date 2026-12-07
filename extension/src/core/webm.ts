@@ -563,12 +563,14 @@ export function planWebmCuesPrefetchBatches(
   fromSec = 0,
   targetBatchSec = 60,
   maxBatches = 240,
-  overlapEntries = 1
+  overlapEntries = 1,
+  maxBatchBytes = 8 * 1024 * 1024
 ): ByteRangeSlice[] {
   const entries = cues.entries.filter((e) => e.endSec > fromSec);
   if (entries.length === 0) return [];
 
   const pad = Math.max(0, Math.floor(overlapEntries));
+  const byteCap = Number.isFinite(maxBatchBytes) && maxBatchBytes > 0 ? maxBatchBytes : Infinity;
   const batches: ByteRangeSlice[] = [];
   let i = 0;
 
@@ -581,6 +583,7 @@ export function planWebmCuesPrefetchBatches(
       const next = entries[j + 1];
       if (next.byteStart !== last.byteEnd + 1) break;
       if (next.startSec - first.startSec >= targetBatchSec) break;
+      if (next.byteEnd - first.byteStart + 1 > byteCap) break;
       last = next;
       j++;
     }
