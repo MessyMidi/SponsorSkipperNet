@@ -56,6 +56,7 @@ export class SkipController {
   private readonly notices = new Map<string, ManagedNoticeState>();
   private noticeSeq = 0;
   private adSuspended = false;
+  private navigationSuspended = false;
   private destroyed = false;
 
   private readonly onTimeUpdate = (): void => {
@@ -193,6 +194,7 @@ export class SkipController {
 
     this.media = media;
     this.mediaKey = mediaKey;
+    this.navigationSuspended = false;
 
     if (!isSameElement) {
       this.attachMediaListeners(media);
@@ -284,7 +286,7 @@ export class SkipController {
   public setAdSuspended(suspended: boolean): void {
     if (this.destroyed || this.adSuspended === suspended) return;
     this.adSuspended = suspended;
-    if (suspended) {
+    if (this.isSuspended()) {
       this.clearTimer();
       this.clearAllNotices();
       this.ui.renderSegments([], 0, this.settings, []);
@@ -293,6 +295,24 @@ export class SkipController {
       this.evaluate(false);
       this.scheduleNextTick();
     }
+  }
+
+  public setNavigationSuspended(suspended: boolean): void {
+    if (this.destroyed || this.navigationSuspended === suspended) return;
+    this.navigationSuspended = suspended;
+    if (this.isSuspended()) {
+      this.clearTimer();
+      this.clearAllNotices();
+      this.ui.renderSegments([], 0, this.settings, []);
+    } else {
+      this.refreshOverlays();
+      this.evaluate(false);
+      this.scheduleNextTick();
+    }
+  }
+
+  private isSuspended(): boolean {
+    return this.adSuspended || this.navigationSuspended;
   }
 
   public setSettings(settings: ExtensionSettings): void {
@@ -346,6 +366,7 @@ export class SkipController {
 
   public resetForNavigation(): void {
     this.clearTimer();
+    this.navigationSuspended = false;
     this.segments = [];
     this.mediaKey = "";
     this.durationHint = 0;
@@ -401,7 +422,7 @@ export class SkipController {
   }
 
   private refreshOverlays(): void {
-    if (this.adSuspended) {
+    if (this.isSuspended()) {
       this.ui.renderSegments([], 0, this.settings, []);
       return;
     }
@@ -679,7 +700,7 @@ export class SkipController {
   }
 
   private evaluate(isUserSeek: boolean): void {
-    if (this.destroyed || !this.media || this.adSuspended) return;
+    if (this.destroyed || !this.media || this.isSuspended()) return;
     const media = this.media;
     if (!isUserSeek && media.seeking && this.extensionSeeks.has(media)) {
       return;
@@ -849,7 +870,7 @@ export class SkipController {
     if (
       this.destroyed ||
       !this.media ||
-      this.adSuspended ||
+      this.isSuspended() ||
       !this.settings.enabled ||
       this.segments.length === 0 ||
       this.media.paused ||

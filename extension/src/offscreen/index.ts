@@ -270,7 +270,7 @@ async function loadBuiltinHeadMetadata(): Promise<void> {
         best_report?: { sponsor_pr_auc?: number };
       };
       const prAuc = meta?.best_report?.sponsor_pr_auc;
-      const verTag = meta?.model_version || "v1.1";
+      const verTag = meta?.model_version || "v1.2";
       if (typeof prAuc === "number" && Number.isFinite(prAuc)) {
         cachedBuiltinHeadName = `Built-in SponsorSkipperNet ${verTag} (PR-AUC ${(prAuc * 100).toFixed(1)}%)`;
       }

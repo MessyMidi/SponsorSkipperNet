@@ -27,6 +27,7 @@ import {
   buildCanonicalPageBase,
   buildGenericMediaKey,
   type CapturedMseFragment,
+  deriveTrackSignature,
   GenericMediaSniffer,
   type RankedAudioCandidate,
   usesQueryRangeProtocol,
@@ -49,6 +50,13 @@ import {
   stabilizeStreamingSegments,
   subtractCoveredRanges,
 } from "../core/scan-window";
+import {
+  isContainerDurationMismatch,
+  isRetiredTrackRequestStale,
+  type RetiredTrackEntry,
+  selectDepartingTrackSignatures,
+  shouldTreatReplaceStateAsBenign,
+} from "../core/spa-navigation";
 import { UrlChangeDebouncer, type UrlNavTrigger } from "../core/url-change-debouncer";
 import {
   base64ToUint8Array,
@@ -68,9 +76,8 @@ import {
   planWebmCuesPrefetchBatches,
   sliceWebmForDecoding,
 } from "../core/webm";
-import { MEDIA_HOOK_CHANNEL } from "../injected/media-hook";
 import { DEFAULT_SETTINGS } from "../shared/categories";
-import { BATTERY_PAUSE_MESSAGE } from "../shared/messages";
+import { BATTERY_PAUSE_MESSAGE, MEDIA_HOOK_CHANNEL } from "../shared/messages";
 import type {
   BatteryPauseChanged,
   BatteryPauseState,
@@ -693,13 +700,23 @@ function bootstrap(): void {
   let currentPageBase = buildCanonicalPageBase(window.location.href);
   let currentPathname = window.location.pathname;
   let currentMediaDuration = 0;
-  let staleSpaTrackSignatures = new Set<string>();
-  let staleSpaFilterUntilMs = 0;
+  const retiredTrackSignatures = new Map<string, RetiredTrackEntry>();
+  const retiredMseTrackIds = new Set<number>();
+  const activeMediaUsedTracks = new Set<string>();
+  const activeMediaMseIds = new Set<number>();
+  let activeMediaBoundMseSeq = 0;
+  let mediaEndedSinceActive = false;
+  let mediaSwapBaseline: PreNavSnapshot | null = null;
+  let mediaLifecycleEl: HTMLMediaElement | null = null;
+  let mediaLifecycleAbort: AbortController | null = null;
   let staleSpaVideoSrc = "";
   let staleSpaDuration = 0;
   let staleSpaCurrentTime = 0;
   let pendingSpaPrevTracks = new Set<string>();
   let pendingSpaPrevMseIds = new Set<number>();
+  let pendingSpaTransitionAtMs = 0;
+  let pendingSpaPrevPageBase = "";
+  let isInitializingMedia = false;
   let currentSegments: SponsorSegment[] = [];
   let scannedRanges: TimeRange[] = [];
   let currentPhase: AnalysisPhase = "idle";
@@ -728,6 +745,7 @@ function bootstrap(): void {
   let mseFlushTimer: number | null = null;
   let upgradePrefetchTimer: number | null = null;
   let gapRetryTimer: number | null = null;
+  let inPlaceSwapTimer: number | null = null;
   let mseEncodedFragStarts = new Set<number>();
   let activeMseTrackId: number | null = null;
   let mediaPollTimer: number | null = null;
@@ -837,6 +855,13 @@ function bootstrap(): void {
     }
   }
 
+  function clearInPlaceSwapTimer(): void {
+    if (inPlaceSwapTimer !== null) {
+      window.clearTimeout(inPlaceSwapTimer);
+      inPlaceSwapTimer = null;
+    }
+  }
+
   function cancelActiveRun(): { gen: number; signal: AbortSignal } {
     generation += 1;
     activeAbortController?.abort();
@@ -845,9 +870,11 @@ function bootstrap(): void {
     clearMseFlushTimer();
     clearUpgradePrefetchTimer();
     clearGapRetryTimer();
+    clearInPlaceSwapTimer();
     skipController.setPlaybackMonitor(null);
     isPrefetchRunning = false;
     isMseFlushRunning = false;
+    isInitializingMedia = false;
     return { gen: generation, signal: activeAbortController.signal };
   }
 
@@ -898,6 +925,194 @@ function bootstrap(): void {
     await initialBatteryPause;
   }
 
+  interface PreNavSnapshot {
+    tracks: Set<string>;
+    mseIds: Set<number>;
+    mseSeq: number;
+    currentTime: number;
+    videoSrc: string;
+    duration: number;
+    ended: boolean;
+    timestampMs: number;
+  }
+
+  function captureCurrentNavSnapshot(): PreNavSnapshot {
+    const activeSrc =
+      currentMedia?.sourceUrl ||
+      (currentMediaEl ? currentMediaEl.currentSrc || currentMediaEl.src || "" : "");
+    return {
+      tracks: new Set(sniffer.getObservedTrackSignatures()),
+      mseIds: new Set(sniffer.getObservedMseTrackIds()),
+      mseSeq: mseSourceCreatedSeq,
+      currentTime:
+        currentMediaEl && Number.isFinite(currentMediaEl.currentTime)
+          ? currentMediaEl.currentTime
+          : latestPlaybackTime,
+      videoSrc: activeSrc,
+      duration: currentMediaDuration,
+      ended: Boolean(mediaEndedSinceActive || currentMediaEl?.ended),
+      timestampMs: Date.now(),
+    };
+  }
+
+  function detachMediaLifecycleListeners(): void {
+    if (mediaLifecycleAbort) {
+      mediaLifecycleAbort.abort();
+      mediaLifecycleAbort = null;
+    }
+    mediaLifecycleEl = null;
+  }
+
+  function attachMediaLifecycleListeners(mediaEl: HTMLMediaElement): void {
+    if (mediaLifecycleEl === mediaEl && mediaLifecycleAbort && !mediaLifecycleAbort.signal.aborted) {
+      return;
+    }
+    detachMediaLifecycleListeners();
+    mediaLifecycleEl = mediaEl;
+    const ctrl = new AbortController();
+    mediaLifecycleAbort = ctrl;
+
+    mediaEl.addEventListener(
+      "ended",
+      () => {
+        if (mediaEl !== currentMediaEl || !currentMediaKey) return;
+        mediaEndedSinceActive = true;
+        if (!mediaSwapBaseline) {
+          mediaSwapBaseline = captureCurrentNavSnapshot();
+        }
+      },
+      { signal: ctrl.signal }
+    );
+
+    mediaEl.addEventListener(
+      "emptied",
+      () => {
+        if (mediaEl !== currentMediaEl || !currentMediaKey) return;
+        if (isPlatformAdBreakActive(mediaEl)) return;
+        if (!mediaSwapBaseline) {
+          mediaSwapBaseline = captureCurrentNavSnapshot();
+        }
+        // Immediately suspend old video segments when the element empties so an incoming
+        // continuous-playback video can never be skipped by the departing video's segments.
+        skipController.setNavigationSuspended(true);
+      },
+      { signal: ctrl.signal }
+    );
+
+    mediaEl.addEventListener(
+      "loadstart",
+      () => {
+        if (mediaEl !== currentMediaEl || !currentMediaKey) return;
+        if (isPlatformAdBreakActive(mediaEl)) return;
+        const nextSrc = mediaEl.currentSrc || mediaEl.src || "";
+        const prevSrc = currentMedia?.sourceUrl ?? "";
+        if (prevSrc && nextSrc && nextSrc !== prevSrc) {
+          if (!mediaSwapBaseline) {
+            mediaSwapBaseline = captureCurrentNavSnapshot();
+          }
+          skipController.setNavigationSuspended(true);
+        }
+      },
+      { signal: ctrl.signal }
+    );
+
+    mediaEl.addEventListener(
+      "loadedmetadata",
+      () => {
+        if (mediaEl !== currentMediaEl || !currentMediaKey) return;
+        if (isPlatformAdBreakActive(mediaEl)) return;
+        if (urlChangeDebouncer.hasPending() || isInitializingMedia) return;
+
+        const nextPageBase = buildCanonicalPageBase(window.location.href);
+        const durNow = Number.isFinite(mediaEl.duration) && mediaEl.duration > 0 ? mediaEl.duration : 0;
+        const majorDurJump =
+          durNow > 5 && currentMediaDuration > 5 && Math.abs(durNow - currentMediaDuration) > 3.5;
+        const nextSrc = mediaEl.currentSrc || mediaEl.src || "";
+        const prevSrc = currentMedia?.sourceUrl ?? "";
+        const blobChangedAfterEnd =
+          Boolean(nextSrc && prevSrc && nextSrc !== prevSrc) &&
+          (mediaEndedSinceActive ||
+            (latestPlaybackTime > 10 &&
+              mediaEl.currentTime < 2 &&
+              mseSourceCreatedSeq > activeMediaBoundMseSeq));
+
+        if (nextPageBase !== currentPageBase) {
+          clearInPlaceSwapTimer();
+          checkMediaPresence();
+        } else if (majorDurJump || blobChangedAfterEnd) {
+          // Wait briefly for an imminent SPA history.pushState before treating this as a
+          // same-URL in-place playlist switch so we never start a duplicate scan under the old URL.
+          clearInPlaceSwapTimer();
+          inPlaceSwapTimer = window.setTimeout(() => {
+            inPlaceSwapTimer = null;
+            if (urlChangeDebouncer.hasPending() || isInitializingMedia) return;
+            checkMediaPresence();
+          }, 350);
+        } else {
+          // Benign same-video reload (e.g. quality switch): update sourceUrl and re-arm skipping.
+          clearInPlaceSwapTimer();
+          if (currentMedia && nextSrc && nextSrc !== currentMedia.sourceUrl) {
+            currentMedia = { ...currentMedia, sourceUrl: nextSrc };
+          }
+          mediaSwapBaseline = null;
+          skipController.setNavigationSuspended(false);
+        }
+      },
+      { signal: ctrl.signal }
+    );
+  }
+
+  function recordRetiredTrack(signature: string, retiredAtMs: number, ownerPageBase: string): void {
+    retiredTrackSignatures.delete(signature);
+    retiredTrackSignatures.set(signature, { retiredAtMs, ownerPageBase });
+    if (retiredTrackSignatures.size > 128) {
+      const oldest = retiredTrackSignatures.keys().next().value;
+      if (oldest !== undefined) retiredTrackSignatures.delete(oldest);
+    }
+  }
+
+  function unretireTracksForPage(pageBase: string): void {
+    if (!pageBase) return;
+    for (const [sig, entry] of Array.from(retiredTrackSignatures.entries())) {
+      if (entry.ownerPageBase === pageBase) {
+        retiredTrackSignatures.delete(sig);
+      }
+    }
+  }
+
+  function retireDepartingMediaTracks(params: {
+    departingTracks: ReadonlySet<string>;
+    departingMseIds: ReadonlySet<number>;
+    prevPageBase: string;
+    nextPageBase: string;
+    transitionAtMs: number;
+    permanentlyRetireMseIds: boolean;
+  }): void {
+    unretireTracksForPage(params.nextPageBase);
+
+    if (params.departingTracks.size > 0) {
+      sniffer.removeTrackSignatures(params.departingTracks);
+      for (const sig of params.departingTracks) {
+        recordRetiredTrack(sig, params.transitionAtMs, params.prevPageBase);
+      }
+    }
+
+    if (params.departingMseIds.size > 0) {
+      const curIds = sniffer.getObservedMseTrackIds();
+      const hasNewerMseTrack = curIds.some((id) => !params.departingMseIds.has(id));
+      if (params.permanentlyRetireMseIds || hasNewerMseTrack) {
+        sniffer.removeMseTracks(params.departingMseIds);
+        for (const id of params.departingMseIds) {
+          retiredMseTrackIds.add(id);
+        }
+      } else {
+        for (const id of params.departingMseIds) {
+          sniffer.clearMseTrackFragments(id);
+        }
+      }
+    }
+  }
+
   function resetMediaState(clearOffscreenKey?: string): void {
     const keyToClear = clearOffscreenKey ?? currentMediaKey;
     if (keyToClear) {
@@ -916,6 +1131,9 @@ function bootstrap(): void {
     currentMode = "idle";
     mseEncodedFragStarts = new Set<number>();
     activeMseTrackId = null;
+    activeMediaUsedTracks.clear();
+    activeMediaMseIds.clear();
+    mediaEndedSinceActive = false;
     lastTier1AttemptAt = 0;
     tier1GapRetries = 0;
     backoff.reset();
@@ -923,11 +1141,21 @@ function bootstrap(): void {
 
   function getEffectiveDuration(): number {
     if (currentMediaEl && Number.isFinite(currentMediaEl.duration) && currentMediaEl.duration > 0) {
-      if (currentMedia && Math.abs(currentMedia.duration - currentMediaEl.duration) > 0.5) {
-        currentMedia = { ...currentMedia, duration: currentMediaEl.duration };
+      const liveSrc = currentMediaEl.currentSrc || currentMediaEl.src || "";
+      const srcSwapped = Boolean(
+        currentMedia?.sourceUrl && liveSrc && liveSrc !== currentMedia.sourceUrl
+      );
+      const majorDurJump =
+        currentMediaDuration > 5 && Math.abs(currentMediaEl.duration - currentMediaDuration) > 3.5;
+      // Never overwrite the bound video's duration with a newly swapped video's duration
+      // before the SPA transition completes.
+      if (!srcSwapped && !majorDurJump) {
+        if (currentMedia && Math.abs(currentMedia.duration - currentMediaEl.duration) > 0.5) {
+          currentMedia = { ...currentMedia, duration: currentMediaEl.duration };
+        }
+        currentMediaDuration = currentMediaEl.duration;
+        return currentMediaEl.duration;
       }
-      currentMediaDuration = currentMediaEl.duration;
-      return currentMediaEl.duration;
     }
     return currentMedia?.duration ?? currentMediaDuration;
   }
@@ -1027,12 +1255,15 @@ function bootstrap(): void {
     isFinalPass: boolean;
     runHeadPredict?: boolean;
   }): Promise<boolean> {
-    if (isStale(params.gen, params.signal) || !currentMedia) return false;
+    if (isStale(params.gen, params.signal) || !currentMedia || !currentMediaKey) return false;
+    const targetMediaKey = currentMediaKey;
+    const isMediaStillCurrent = (): boolean =>
+      !isStale(params.gen, params.signal) && Boolean(currentMedia) && currentMediaKey === targetMediaKey;
     const totalDuration = Math.max(getEffectiveDuration(), params.keepStartSec + 1);
 
     const encPayload = {
       type: "ENCODE_AUDIO_BATCH",
-      mediaKey: currentMediaKey,
+      mediaKey: targetMediaKey,
       audioBase64: params.audioBase64,
       pcmFloat32Base64: params.pcmFloat32Base64,
       pcmSampleRate: params.pcmSampleRate,
@@ -1043,13 +1274,13 @@ function bootstrap(): void {
       backendPreference: currentSettings.inferenceBackend,
     };
     let encResp = await sendRuntimeMessage<EncodeAudioBatchResponse>(encPayload);
-    if (isStale(params.gen, params.signal)) return false;
+    if (!isMediaStillCurrent()) return false;
     // Retry once if the MV3 service worker / offscreen IPC port briefly dropped
     if (!encResp) {
       await sleepAbortable(400, params.signal);
-      if (isStale(params.gen, params.signal)) return false;
+      if (!isMediaStillCurrent()) return false;
       encResp = await sendRuntimeMessage<EncodeAudioBatchResponse>(encPayload);
-      if (isStale(params.gen, params.signal)) return false;
+      if (!isMediaStillCurrent()) return false;
     }
     if (!encResp?.ok) {
       const errMsg = encResp?.error || "Local audio encoding failed";
@@ -1084,7 +1315,7 @@ function bootstrap(): void {
       if (params.runHeadPredict !== false && hasEnoughContext) {
         const predResp = await sendRuntimeMessage<PredictSponsorHeadResponse>({
           type: "PREDICT_SPONSOR_HEAD",
-          mediaKey: currentMediaKey,
+          mediaKey: targetMediaKey,
           islandStartSec: island.start,
           islandEndSec: island.end,
           totalDuration: liveDur,
@@ -1092,7 +1323,7 @@ function bootstrap(): void {
           otherThreshold: currentSettings.otherThreshold,
           backendPreference: currentSettings.inferenceBackend,
         });
-        if (isStale(params.gen, params.signal)) return false;
+        if (!isMediaStillCurrent()) return false;
         if (!predResp?.ok) {
           const errMsg = predResp?.error || "Local SponsorSkipperNet prediction failed";
           if (isFatalModelErrorMessage(errMsg)) {
@@ -1129,14 +1360,14 @@ function bootstrap(): void {
 
     const saveResp = await sendRuntimeMessage<SaveLocalScanResultResponse>({
       type: "SAVE_LOCAL_SCAN_RESULT",
-      media: { ...currentMedia, duration: liveDur },
+      media: { ...currentMedia!, duration: liveDur },
       segments: currentSegments,
       scannedRanges,
       addedElapsedMs: addedMs,
       addedAudioSec: addedSec,
       isFirstScanForVideo: !hasRecordedFirstScan,
     });
-    if (isStale(params.gen, params.signal)) return false;
+    if (!isMediaStillCurrent()) return false;
 
     hasRecordedFirstScan = true;
     if (saveResp?.ok) {
@@ -1704,7 +1935,12 @@ function bootstrap(): void {
     gen: number,
     signal: AbortSignal
   ): Promise<boolean> {
-    if (!currentSettings.speculativePrefetch || isPrefetchRunning || fatalErrorEncountered) {
+    if (
+      isStale(gen, signal) ||
+      !currentSettings.speculativePrefetch ||
+      isPrefetchRunning ||
+      fatalErrorEncountered
+    ) {
       return false;
     }
 
@@ -1758,6 +1994,10 @@ function bootstrap(): void {
 
     isPrefetchRunning = true;
     lastTier1AttemptAt = Date.now();
+    const getSettledMediaDuration = (): number =>
+      mediaEl.readyState >= 1 && Number.isFinite(mediaEl.duration) && mediaEl.duration > 15
+        ? mediaEl.duration
+        : 0;
     let deferredMuxedCandidate: {
       signature: string | null;
       activeMirrorUrl: string;
@@ -1851,7 +2091,10 @@ function bootstrap(): void {
           if (isStale(gen, signal)) return false;
 
           if (fullGet.resp.videoOnly) {
-            if (cand.signature) sniffer.markTrackVerdict(cand.signature, "video_only");
+            if (cand.signature) {
+              sniffer.markTrackVerdict(cand.signature, "video_only");
+              activeMediaUsedTracks.add(cand.signature);
+            }
             continue;
           }
 
@@ -1861,23 +2104,44 @@ function bootstrap(): void {
               fullGet.resp.bytes.byteOffset + fullGet.resp.bytes.byteLength
             ) as ArrayBuffer;
             if (isContainerVideoOnly(fullBuf)) {
-              if (cand.signature) sniffer.markTrackVerdict(cand.signature, "video_only");
+              if (cand.signature) {
+                sniffer.markTrackVerdict(cand.signature, "video_only");
+                activeMediaUsedTracks.add(cand.signature);
+              }
               continue;
             }
-            if (cand.signature) {
-              if (looksLikeWebmHeader(fullGet.resp.bytes)) {
-                const wInfo = inspectWebmTracks(fullBuf);
-                if (wInfo.hasTracks && wInfo.hasAudio) {
-                  sniffer.markTrackVerdict(cand.signature, wInfo.hasVideo ? "muxed" : "audio");
-                }
-              } else {
-                const fullInfo = inspectIsoBmffTracks(fullBuf);
-                if (fullInfo.hasMoov && fullInfo.hasAudio) {
-                  sniffer.markTrackVerdict(cand.signature, fullInfo.hasVideo ? "muxed" : "audio");
-                }
+            const settledDur = getSettledMediaDuration();
+            if (looksLikeWebmHeader(fullGet.resp.bytes)) {
+              const wInfo = inspectWebmTracks(fullBuf);
+              if (
+                wInfo.durationSec > 0 &&
+                isContainerDurationMismatch(wInfo.durationSec, settledDur, true)
+              ) {
+                continue;
+              }
+              if (cand.signature && wInfo.hasTracks && wInfo.hasAudio) {
+                sniffer.markTrackVerdict(cand.signature, wInfo.hasVideo ? "muxed" : "audio");
+                activeMediaUsedTracks.add(cand.signature);
+              }
+            } else {
+              const fullInfo = inspectIsoBmffTracks(fullBuf);
+              const fullSidx = parseSidxBox(fullBuf, 0);
+              const fullSidxDur = fullSidx
+                ? fullSidx.entries.reduce(
+                    (maxEnd, e) => (e.referenceType === 0 ? Math.max(maxEnd, e.endSec) : maxEnd),
+                    0
+                  )
+                : 0;
+              if (fullSidxDur > 0 && isContainerDurationMismatch(fullSidxDur, settledDur, true)) {
+                continue;
+              }
+              if (cand.signature && fullInfo.hasMoov && fullInfo.hasAudio) {
+                sniffer.markTrackVerdict(cand.signature, fullInfo.hasVideo ? "muxed" : "audio");
+                activeMediaUsedTracks.add(cand.signature);
               }
             }
             try {
+              if (cand.signature) activeMediaUsedTracks.add(cand.signature);
               await processFmp4Buffer(fullBuf, gen, signal);
               if (isFullMediaCovered(scannedRanges, getEffectiveDuration())) return true;
             } catch (err) {
@@ -1903,7 +2167,10 @@ function bootstrap(): void {
         if (isStale(gen, signal)) return false;
 
         if (probeResp.videoOnly) {
-          if (cand.signature) sniffer.markTrackVerdict(cand.signature, "video_only");
+          if (cand.signature) {
+            sniffer.markTrackVerdict(cand.signature, "video_only");
+            activeMediaUsedTracks.add(cand.signature);
+          }
           continue;
         }
 
@@ -1929,12 +2196,22 @@ function bootstrap(): void {
         if (looksLikeWebmHeader(probeBytes)) {
           const webmInfo = inspectWebmTracks(probeBuffer);
           if (webmInfo.hasTracks && !webmInfo.hasAudio && webmInfo.hasVideo) {
-            if (cand.signature) sniffer.markTrackVerdict(cand.signature, "video_only");
+            if (cand.signature) {
+              sniffer.markTrackVerdict(cand.signature, "video_only");
+              activeMediaUsedTracks.add(cand.signature);
+            }
+            continue;
+          }
+          if (
+            webmInfo.durationSec > 0 &&
+            isContainerDurationMismatch(webmInfo.durationSec, getSettledMediaDuration(), true)
+          ) {
             continue;
           }
           if (webmInfo.hasTracks && webmInfo.hasAudio) {
             if (cand.signature) {
               sniffer.markTrackVerdict(cand.signature, webmInfo.hasVideo ? "muxed" : "audio");
+              activeMediaUsedTracks.add(cand.signature);
             }
             if (
               webmInfo.hasVideo &&
@@ -2044,7 +2321,12 @@ function bootstrap(): void {
           }
 
           if (webmCues && webmCues.entries.length > 0 && webmInfo.initSegment) {
+            const cuesDur = webmCues.entries.reduce((maxEnd, e) => Math.max(maxEnd, e.endSec), 0);
+            if (isContainerDurationMismatch(cuesDur, getSettledMediaDuration(), true)) {
+              continue;
+            }
             try {
+              if (cand.signature) activeMediaUsedTracks.add(cand.signature);
               const ok = await runWebmCuesPrefetch({
                 signature: cand.signature,
                 activeMirrorUrl: usedUrl,
@@ -2110,6 +2392,7 @@ function bootstrap(): void {
         if (info.hasMoov && !info.hasAudio && info.hasVideo) {
           if (cand.signature) {
             sniffer.markTrackVerdict(cand.signature, "video_only");
+            activeMediaUsedTracks.add(cand.signature);
           }
           continue;
         }
@@ -2117,6 +2400,7 @@ function bootstrap(): void {
         if (info.hasMoov && info.hasAudio) {
           if (cand.signature) {
             sniffer.markTrackVerdict(cand.signature, info.hasVideo ? "muxed" : "audio");
+            activeMediaUsedTracks.add(cand.signature);
           }
           // If this is a muxed audio+video container and there are still unchecked candidates,
           // defer it so a smaller dedicated audio-only track wins first!
@@ -2175,7 +2459,25 @@ function bootstrap(): void {
         // Works for ANY duration / file size without needing the entire file in memory.
         const sidx = parseSidxBox(probeBuffer, 0);
         if (sidx && sidx.entries.length > 0 && info.initSegment) {
+          const parsedRangeSidx = probeResp.contentRange
+            ? parseContentRangeHeader(probeResp.contentRange)
+            : null;
+          const knownTotalSidx = parsedRangeSidx?.total ?? (cand.totalBytes > 0 ? cand.totalBytes : 0);
+          const sidxTotalDur = sidx.entries.reduce(
+            (maxEnd, e) => (e.referenceType === 0 ? Math.max(maxEnd, e.endSec) : maxEnd),
+            0
+          );
+          const sidxLastByte = sidx.entries.reduce(
+            (maxEnd, e) => (e.referenceType === 0 ? Math.max(maxEnd, e.byteEnd) : maxEnd),
+            0
+          );
+          const sidxReachesFileEnd =
+            knownTotalSidx <= 0 || sidxLastByte >= knownTotalSidx * 0.9;
+          if (isContainerDurationMismatch(sidxTotalDur, getSettledMediaDuration(), sidxReachesFileEnd)) {
+            continue;
+          }
           try {
+            if (cand.signature) activeMediaUsedTracks.add(cand.signature);
             const ok = await runSidxGuidedPrefetch({
               signature: cand.signature,
               activeMirrorUrl: usedUrl,
@@ -2287,7 +2589,9 @@ function bootstrap(): void {
 
       return scannedRanges.length > 0;
     } finally {
-      isPrefetchRunning = false;
+      if (gen === generation) {
+        isPrefetchRunning = false;
+      }
     }
   }
 
@@ -2297,12 +2601,16 @@ function bootstrap(): void {
    * windows and prepends 1 left-overlap fragment for seamless codec/encoder boundary context.
    */
   async function flushMseCapturedFragments(gen: number, signal: AbortSignal): Promise<boolean> {
+    if (isStale(gen, signal)) {
+      return false;
+    }
     if (isPrefetchRunning || isMseFlushRunning || fatalErrorEncountered) {
       mseFlushPending = true;
       return false;
     }
     const track = sniffer.getPrimaryMseTrack();
     if (!track || !track.initSegment || track.fragments.length === 0) return false;
+    activeMediaMseIds.add(track.sourceBufferId);
     if (activeMseTrackId !== track.sourceBufferId) {
       activeMseTrackId = track.sourceBufferId;
       mseEncodedFragStarts.clear();
@@ -2477,7 +2785,9 @@ function bootstrap(): void {
       }
       return false;
     } finally {
-      isMseFlushRunning = false;
+      if (gen === generation) {
+        isMseFlushRunning = false;
+      }
       // If more MSE fragments arrived while this flush was encoding, schedule the next pass promptly
       if (
         mseFlushPending &&
@@ -2748,10 +3058,20 @@ function bootstrap(): void {
     prevTrackSigs: ReadonlySet<string>,
     timeoutMs: number,
     signal: AbortSignal
-  ): Promise<{ mediaEl: HTMLMediaElement; swapped: boolean }> {
+  ): Promise<{ mediaEl: HTMLMediaElement; swapped: boolean; domSwapped: boolean }> {
     const hasDurationSwapped = (el: HTMLMediaElement): boolean => {
       const d = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
       return prevDur > 0 && d > 0 && Math.abs(d - prevDur) > 2.0;
+    };
+    const isDomMediaSwapped = (el: HTMLMediaElement): boolean => {
+      if (!el.isConnected) return true;
+      const active = findPrimaryMediaElement(document);
+      if (active && active !== prevEl) return true;
+      const target = active ?? el;
+      const nextSrc = target.currentSrc || target.src || "";
+      if (prevSrc && nextSrc && nextSrc !== prevSrc) return true;
+      if (hasDurationSwapped(target)) return true;
+      return false;
     };
     const hasNewStreamOrSource = (): boolean => {
       if (mseSourceCreatedSeq !== prevMseSeq) return true;
@@ -2762,77 +3082,81 @@ function bootstrap(): void {
     };
 
     if (signal.aborted || (!prevSrc && prevDur <= 0)) {
-      return Promise.resolve({ mediaEl: prevEl, swapped: false });
+      return Promise.resolve({ mediaEl: prevEl, swapped: false, domSwapped: false });
     }
-    const curSrc = prevEl.currentSrc || prevEl.src || "";
-    if (
-      !prevEl.isConnected ||
-      (prevSrc && curSrc && curSrc !== prevSrc) ||
-      hasDurationSwapped(prevEl) ||
-      hasNewStreamOrSource()
-    ) {
+    if (isDomMediaSwapped(prevEl)) {
       return Promise.resolve({
         mediaEl: findPrimaryMediaElement(document) ?? prevEl,
         swapped: true,
+        domSwapped: true,
       });
     }
 
     return new Promise((resolve) => {
       let settled = false;
-      const finish = (swapped: boolean) => {
+      let sawStreamSwap = hasNewStreamOrSource();
+      let streamGraceTimer: number | null = null;
+
+      const finish = (swapped: boolean, domSwapped: boolean) => {
         if (settled) return;
         settled = true;
         window.clearTimeout(timer);
+        if (streamGraceTimer !== null) {
+          window.clearTimeout(streamGraceTimer);
+          streamGraceTimer = null;
+        }
         window.clearInterval(poll);
         signal.removeEventListener("abort", onAbort);
-        prevEl.removeEventListener("emptied", onMediaReset);
+        prevEl.removeEventListener("emptied", onDomSwapEvent);
         prevEl.removeEventListener("loadstart", onMediaReset);
         prevEl.removeEventListener("loadedmetadata", onMetaReady);
         prevEl.removeEventListener("durationchange", onMetaReady);
-        resolve({ mediaEl: findPrimaryMediaElement(document) ?? prevEl, swapped });
+        resolve({ mediaEl: findPrimaryMediaElement(document) ?? prevEl, swapped, domSwapped });
       };
-      const onAbort = () => finish(false);
+      const armStreamGrace = () => {
+        if (streamGraceTimer !== null) return;
+        streamGraceTimer = window.setTimeout(() => {
+          streamGraceTimer = null;
+          finish(true, isDomMediaSwapped(prevEl));
+        }, Math.min(1500, timeoutMs));
+      };
+      const onAbort = () => finish(false, false);
+      const onDomSwapEvent = () => {
+        finish(true, true);
+      };
       const onMediaReset = () => {
-        const nextSrc = prevEl.currentSrc || prevEl.src || "";
-        if (
-          !prevEl.isConnected ||
-          (prevSrc && nextSrc && nextSrc !== prevSrc) ||
-          hasDurationSwapped(prevEl) ||
-          hasNewStreamOrSource()
-        ) {
-          finish(true);
+        if (isDomMediaSwapped(prevEl)) {
+          finish(true, true);
+        } else if (hasNewStreamOrSource()) {
+          sawStreamSwap = true;
+          armStreamGrace();
         }
       };
       const onMetaReady = () => {
         const nextSrc = prevEl.currentSrc || prevEl.src || "";
-        if (
-          !prevEl.isConnected ||
-          (prevSrc && nextSrc !== prevSrc) ||
-          hasDurationSwapped(prevEl) ||
-          hasNewStreamOrSource()
-        ) {
-          finish(true);
+        if (!prevEl.isConnected || (prevSrc && nextSrc !== prevSrc) || hasDurationSwapped(prevEl)) {
+          finish(true, true);
+        } else if (hasNewStreamOrSource()) {
+          sawStreamSwap = true;
+          armStreamGrace();
         }
       };
       const poll = window.setInterval(() => {
-        if (hasNewStreamOrSource()) {
-          finish(true);
+        if (isDomMediaSwapped(prevEl)) {
+          finish(true, true);
           return;
         }
-        const active = findPrimaryMediaElement(document);
-        if (active && active !== prevEl) {
-          finish(true);
-          return;
-        }
-        const target = active ?? prevEl;
-        const nextSrc = target.currentSrc || target.src || "";
-        if ((prevSrc && nextSrc && nextSrc !== prevSrc) || hasDurationSwapped(target)) {
-          finish(true);
+        if (!sawStreamSwap && hasNewStreamOrSource()) {
+          sawStreamSwap = true;
+          armStreamGrace();
         }
       }, 100);
-      const timer = window.setTimeout(() => finish(false), timeoutMs);
+      const timer = window.setTimeout(() => finish(sawStreamSwap, false), timeoutMs);
+      if (sawStreamSwap) {
+        armStreamGrace();
+      }
       signal.addEventListener("abort", onAbort, { once: true });
-      prevEl.addEventListener("emptied", onMediaReset);
+      prevEl.addEventListener("emptied", onDomSwapEvent);
       prevEl.addEventListener("loadstart", onMediaReset);
       prevEl.addEventListener("loadedmetadata", onMetaReady);
       prevEl.addEventListener("durationchange", onMetaReady);
@@ -2862,6 +3186,7 @@ function bootstrap(): void {
     }
 
     const { gen, signal } = cancelActiveRun();
+    isInitializingMedia = true;
 
     try {
       const settings = await loadSettings();
@@ -2879,9 +3204,11 @@ function bootstrap(): void {
       if (!resumingFromBattery) skipController.setSettings(settings);
 
       // After an SPA history transition, wait for the player to actually swap out the previous
-      // video's MediaSource/src before clearing old tracks or reading duration.
-      // Only discard previous tracks if the media actually swapped (never on URL-cleanup replaceState!).
+      // video's MediaSource/src before reading duration/metadata so departing media never leaks.
       let mediaEl = initialMediaEl;
+      let spaDomSwapped = !afterSpaNavigation;
+      const prevSpaSrc = staleSpaVideoSrc;
+      const prevSpaDur = staleSpaDuration;
       if (afterSpaNavigation && (staleSpaVideoSrc || staleSpaDuration > 0)) {
         reportStatus({
           phase: "detecting_media",
@@ -2900,34 +3227,33 @@ function bootstrap(): void {
         );
         if (isStale(gen, signal)) return;
         mediaEl = swapRes.mediaEl;
+        spaDomSwapped = swapRes.domSwapped;
         staleSpaVideoSrc = "";
         staleSpaDuration = 0;
 
         const savedPrevTracks = new Set(pendingSpaPrevTracks);
         const savedPrevMseIds = new Set(pendingSpaPrevMseIds);
+        const savedTransitionAtMs = pendingSpaTransitionAtMs || Date.now();
+        const savedPrevPageBase = pendingSpaPrevPageBase;
         pendingSpaPrevTracks.clear();
         pendingSpaPrevMseIds.clear();
+        pendingSpaTransitionAtMs = 0;
+        pendingSpaPrevPageBase = "";
 
-        if (swapRes.swapped) {
-          if (savedPrevTracks.size > 0) {
-            staleSpaTrackSignatures = new Set(savedPrevTracks);
-            staleSpaFilterUntilMs = Date.now() + 4000;
-            sniffer.removeTrackSignatures(staleSpaTrackSignatures);
-          }
-          // Only remove old MSE SourceBuffers so newly created video's init segment is preserved
-          if (savedPrevMseIds.size > 0) {
-            sniffer.removeMseTracks(savedPrevMseIds);
-          } else {
-            sniffer.clearMseTracks();
-          }
-        } else if (savedPrevMseIds.size > 0) {
-          // Even if swap detection timed out, remove previous video's tracks once a newer
-          // audio SourceBuffer has arrived so stale audio never leaks into the new page.
-          const curIds = sniffer.getObservedMseTrackIds();
-          if (curIds.some((id) => !savedPrevMseIds.has(id))) {
-            sniffer.removeMseTracks(savedPrevMseIds);
-          }
-        }
+        const nextSrcAfterWait = mediaEl.currentSrc || mediaEl.src || "";
+        const srcDefinitelySwapped = Boolean(
+          spaDomSwapped ||
+            (prevSpaSrc && nextSrcAfterWait && nextSrcAfterWait !== prevSpaSrc) ||
+            mseSourceCreatedSeq !== staleSpaMseSourceSeq
+        );
+        retireDepartingMediaTracks({
+          departingTracks: savedPrevTracks,
+          departingMseIds: savedPrevMseIds,
+          prevPageBase: savedPrevPageBase,
+          nextPageBase: buildCanonicalPageBase(window.location.href),
+          transitionAtMs: savedTransitionAtMs,
+          permanentlyRetireMseIds: srcDefinitelySwapped,
+        });
       }
 
       if (isPlatformAdBreakActive(mediaEl)) {
@@ -2946,12 +3272,15 @@ function bootstrap(): void {
       await waitForMediaMetadata(mediaEl, 2500, signal);
       if (isStale(gen, signal)) return;
 
-      if (staleSpaTrackSignatures.size > 0 && Date.now() <= staleSpaFilterUntilMs) {
-        sniffer.removeTrackSignatures(staleSpaTrackSignatures);
-      }
-
-      const dur = Number.isFinite(mediaEl.duration) && mediaEl.duration > 0 ? mediaEl.duration : 0;
+      const rawDur = Number.isFinite(mediaEl.duration) && mediaEl.duration > 0 ? mediaEl.duration : 0;
       const sourceUrl = mediaEl.currentSrc || mediaEl.src || undefined;
+      const hasStaleSpaDuration =
+        afterSpaNavigation &&
+        !spaDomSwapped &&
+        prevSpaDur > 5 &&
+        Boolean(prevSpaSrc && sourceUrl === prevSpaSrc) &&
+        Math.abs(rawDur - prevSpaDur) < 1.0;
+      const dur = hasStaleSpaDuration ? 0 : rawDur;
       const mediaKey = buildGenericMediaKey(window.location.href, sourceUrl, dur);
       const pageBase = buildCanonicalPageBase(window.location.href);
       const isDurationRefinement =
@@ -2969,12 +3298,23 @@ function bootstrap(): void {
       currentMediaEl = mediaEl;
       currentMediaKey = mediaKey;
       currentPageBase = pageBase;
+      currentPathname = window.location.pathname;
       currentMediaDuration = dur;
+      activeMediaBoundMseSeq = mseSourceCreatedSeq;
+      mediaEndedSinceActive = false;
+      mediaSwapBaseline = null;
+      for (const id of sniffer.getObservedMseTrackIds()) {
+        if (!retiredMseTrackIds.has(id)) {
+          activeMediaMseIds.add(id);
+        }
+      }
+      attachMediaLifecycleListeners(mediaEl);
+
       const rawPlayhead = Number.isFinite(mediaEl.currentTime) ? mediaEl.currentTime : 0;
       const isStaleSpaPlayhead =
         afterSpaNavigation &&
         staleSpaCurrentTime > 5 &&
-        mediaEl.readyState < 2 &&
+        (mediaEl.readyState < 2 || !spaDomSwapped) &&
         Math.abs(rawPlayhead - staleSpaCurrentTime) < 1.5;
       latestPlaybackTime = isStaleSpaPlayhead ? 0 : rawPlayhead;
       if (!isStaleSpaPlayhead) {
@@ -3078,6 +3418,10 @@ function bootstrap(): void {
         }
       }
 
+      // Release initialization guard now that currentMediaKey & stream waiting are settled,
+      // right before launching Tier 1 / Tier 2 / Tier 3 acquisition.
+      isInitializingMedia = false;
+
       // Tier 1: Speculative prefetch / direct audio stream
       const prefetched = await trySpeculativePrefetch(mediaEl, gen, signal);
       if (isStale(gen, signal)) return;
@@ -3135,27 +3479,16 @@ function bootstrap(): void {
         message: "Local scan failed",
         error: msg,
       });
+    } finally {
+      if (gen === generation) {
+        isInitializingMedia = false;
+      }
     }
-  }
-
-  interface PreNavSnapshot {
-    tracks: Set<string>;
-    mseIds: Set<number>;
-    mseSeq: number;
-    currentTime: number;
   }
 
   const urlChangeDebouncer = new UrlChangeDebouncer<PreNavSnapshot>({
     delayMs: URL_CHANGE_DEBOUNCE_MS,
-    captureSnapshot: () => ({
-      tracks: new Set(sniffer.getObservedTrackSignatures()),
-      mseIds: new Set(sniffer.getObservedMseTrackIds()),
-      mseSeq: mseSourceCreatedSeq,
-      currentTime:
-        currentMediaEl && Number.isFinite(currentMediaEl.currentTime)
-          ? currentMediaEl.currentTime
-          : latestPlaybackTime,
-    }),
+    captureSnapshot: () => mediaSwapBaseline ?? captureCurrentNavSnapshot(),
     onSettled: (burst) => {
       checkMediaPresence(burst.method, burst.snapshot);
     },
@@ -3169,6 +3502,10 @@ function bootstrap(): void {
 
     if (data.kind === "URL_CHANGED") {
       const method: UrlNavTrigger = data.method === "replaceState" ? "replaceState" : "pushState";
+      clearInPlaceSwapTimer();
+      if (currentMediaKey && buildCanonicalPageBase(window.location.href) !== currentPageBase) {
+        skipController.setNavigationSuspended(true);
+      }
       // Debounce rapid URL transition bursts (e.g. pushState followed by replaceState query
       // cleanup) while preserving the pre-burst track/MSE snapshot from the first event.
       urlChangeDebouncer.schedule(method);
@@ -3188,21 +3525,45 @@ function bootstrap(): void {
       if (isPlatformAdBreakActive(currentMediaEl ?? findPrimaryMediaElement(document))) {
         return;
       }
+      const reqRange = String(data.requestRange ?? "");
+      const observedAt = Number(data.timestamp ?? Date.now());
+      const requestStartedAt = Number(data.requestStartedAt ?? observedAt);
+      const signature = deriveTrackSignature(data.url);
+      const retiredEntry = retiredTrackSignatures.get(signature);
+      if (retiredEntry) {
+        if (
+          isRetiredTrackRequestStale({
+            entry: retiredEntry,
+            currentPageBase: buildCanonicalPageBase(window.location.href),
+            url: data.url,
+            requestRange: reqRange,
+            requestStartedAt,
+          })
+        ) {
+          return;
+        }
+        retiredTrackSignatures.delete(signature);
+      }
+
       const rec = sniffer.recordNetworkAudio({
         url: data.url,
         contentType: String(data.contentType ?? ""),
-        requestRange: String(data.requestRange ?? ""),
+        requestRange: reqRange,
         contentRange: String(data.contentRange ?? ""),
         contentLength: Number(data.contentLength ?? 0),
         acceptRanges: String(data.acceptRanges ?? ""),
         status: Number(data.status ?? 0),
-        observedAt: Number(data.timestamp ?? Date.now()),
+        observedAt,
+        requestStartedAt,
       });
-      if (Date.now() <= staleSpaFilterUntilMs && staleSpaTrackSignatures.has(rec.signature)) {
-        sniffer.removeTrackSignatures(staleSpaTrackSignatures);
+      notifyStreamArrival();
+
+      // Never launch a concurrent Tier-1 upgrade against the departing video while a URL
+      // transition is debouncing, `<video>` has already emptied, or `analyzeCurrentMedia` is
+      // still initializing the next media session.
+      if (urlChangeDebouncer.hasPending() || isInitializingMedia || mediaSwapBaseline !== null) {
         return;
       }
-      notifyStreamArrival();
 
       // If we previously fell back to MSE/Live/Idle because no audio URL had arrived yet,
       // or an earlier Tier 1 pass exited with unscanned gaps, schedule a Tier 1 upgrade/gap-fill.
@@ -3232,6 +3593,9 @@ function bootstrap(): void {
       if (settingsLoaded && !isEnabledForCurrentPage(currentSettings)) {
         return;
       }
+      if (retiredMseTrackIds.has(data.sourceBufferId)) {
+        return;
+      }
       if (isPlatformAdBreakActive(currentMediaEl ?? findPrimaryMediaElement(document))) {
         return;
       }
@@ -3242,6 +3606,9 @@ function bootstrap(): void {
       );
       if (res.hasInit || res.addedFragments > 0) {
         notifyStreamArrival();
+      }
+      if (urlChangeDebouncer.hasPending() || isInitializingMedia || mediaSwapBaseline !== null) {
+        return;
       }
       if (
         res.addedFragments > 0 &&
@@ -3345,75 +3712,123 @@ function bootstrap(): void {
     const nextPathname = window.location.pathname;
     const rawPageChanged = nextPageBase !== currentPageBase;
 
+    // Do not interrupt an in-flight media initialization / SPA swap wait or pending
+    // loadedmetadata-to-pushState grace window on the 1s poll timer.
+    if (!navTrigger && !rawPageChanged && (isInitializingMedia || inPlaceSwapTimer !== null)) {
+      return;
+    }
+
     // Route poll-discovered URL changes through the same debouncer so a poll tick never
     // races ahead of an imminent `URL_CHANGED (replaceState)` message and resets active scans.
     if (!navTrigger && rawPageChanged && currentMediaKey) {
+      skipController.setNavigationSuspended(true);
       urlChangeDebouncer.schedule("poll");
       return;
     }
 
     const primary = findPrimaryMediaElement(document);
 
-    // If the site called `history.replaceState` on the SAME pathname (e.g. stripping query/tracking
-    // parameters) while the exact same `<video>` element remains active with no new MediaSource or
-    // duration jump, treat it as URL canonicalization — NEVER cancel or wipe the active scan!
+    // Treat `history.replaceState` on the same pathname as benign URL canonicalization ONLY
+    // when every media-unchanged signal agrees (no emptied/src swap, no new MSE source, no
+    // duration jump, no new observed track).
     let pageChanged = rawPageChanged;
-    if (
-      rawPageChanged &&
-      navTrigger === "replaceState" &&
-      nextPathname === currentPathname &&
-      primary &&
-      primary === currentMediaEl &&
-      currentMediaKey
-    ) {
-      const curSrc = primary.currentSrc || primary.src || "";
-      const durNow = Number.isFinite(primary.duration) && primary.duration > 0 ? primary.duration : 0;
-      const directSrcChangedDuringReplace =
-        Boolean(curSrc && !curSrc.startsWith("blob:") && !curSrc.startsWith("data:")) &&
-        curSrc !== (currentMedia?.sourceUrl ?? "");
-      const majorDurChangedDuringReplace =
-        durNow > 5 && currentMediaDuration > 5 && Math.abs(durNow - currentMediaDuration) > 3.5;
-      const noNewMseDuringReplace =
-        mseSourceCreatedSeq === (preNavSnapshot?.mseSeq ?? mseSourceCreatedSeq);
-      if (
-        (curSrc && curSrc === (currentMedia?.sourceUrl ?? "")) ||
-        (!directSrcChangedDuringReplace && !majorDurChangedDuringReplace && noNewMseDuringReplace)
-      ) {
+    if (rawPageChanged && currentMediaKey) {
+      const curSrc = primary ? primary.currentSrc || primary.src || "" : "";
+      const durNow = primary && Number.isFinite(primary.duration) && primary.duration > 0 ? primary.duration : 0;
+      const preTracks = preNavSnapshot?.tracks;
+      const hasNewObservedTrack = preTracks
+        ? sniffer.getObservedTrackSignatures().some((sig) => !preTracks.has(sig))
+        : false;
+      const benignReplace = shouldTreatReplaceStateAsBenign({
+        navTrigger,
+        prevPathname: currentPathname,
+        nextPathname,
+        sameMediaElement: Boolean(primary && primary === currentMediaEl),
+        hasCurrentMediaKey: Boolean(currentMediaKey),
+        mediaSwapDetected: mediaSwapBaseline !== null,
+        prevVideoSrc: preNavSnapshot?.videoSrc ?? (currentMedia?.sourceUrl ?? ""),
+        currentVideoSrc: curSrc,
+        prevDuration: preNavSnapshot?.duration ?? currentMediaDuration,
+        currentDuration: durNow,
+        preNavMseSeq: preNavSnapshot?.mseSeq ?? mseSourceCreatedSeq,
+        currentMseSeq: mseSourceCreatedSeq,
+        hasNewObservedTrack,
+        wasEnded: Boolean(preNavSnapshot?.ended || mediaEndedSinceActive || primary?.ended),
+      });
+      if (benignReplace) {
         currentPageBase = nextPageBase;
+        skipController.setNavigationSuspended(false);
         pageChanged = false;
       }
     }
 
     if (pageChanged) {
+      const prevPageBase = currentPageBase;
       currentPageBase = nextPageBase;
       currentPathname = nextPathname;
-      // Snapshot the departing video's media src & track signatures WITHOUT wiping `sniffer` yet;
-      // they are only discarded once `waitForSpaMediaSwap` confirms the media actually swapped!
-      pendingSpaPrevTracks = preNavSnapshot
-        ? new Set(preNavSnapshot.tracks)
-        : new Set(sniffer.getObservedTrackSignatures());
-      pendingSpaPrevMseIds = preNavSnapshot
-        ? new Set(preNavSnapshot.mseIds)
-        : new Set(sniffer.getObservedMseTrackIds());
-      staleSpaMseSourceSeq = preNavSnapshot ? preNavSnapshot.mseSeq : mseSourceCreatedSeq;
-      staleSpaVideoSrc = currentMediaEl ? currentMediaEl.currentSrc || currentMediaEl.src || "" : "";
-      staleSpaDuration = currentMediaDuration;
-      staleSpaCurrentTime =
-        preNavSnapshot?.currentTime ??
-        (currentMediaEl && Number.isFinite(currentMediaEl.currentTime)
-          ? currentMediaEl.currentTime
-          : latestPlaybackTime);
+
+      const hadBaseline = mediaSwapBaseline !== null;
+      const snap = mediaSwapBaseline ?? preNavSnapshot ?? captureCurrentNavSnapshot();
+      const curSrcNow = primary ? primary.currentSrc || primary.src || "" : "";
+      const srcAlreadySwapped = Boolean(
+        snap.videoSrc && curSrcNow && curSrcNow !== snap.videoSrc
+      );
+      const wasPreSwapped = Boolean(
+        !hadBaseline && (navTrigger === "poll" || srcAlreadySwapped)
+      );
+
+      const departingTracks = selectDepartingTrackSignatures({
+        preNavTracks: snap.tracks,
+        usedByPrevVideo: activeMediaUsedTracks,
+        getTrackFirstObservedAt: (sig) => sniffer.getTrackFirstObservedAt(sig),
+        transitionAtMs: snap.timestampMs,
+        wasPreSwapped,
+      });
+      const departingMseIds = new Set<number>(activeMediaMseIds);
+      if (!wasPreSwapped || departingMseIds.size === 0) {
+        for (const id of snap.mseIds) {
+          departingMseIds.add(id);
+        }
+      }
+
+      pendingSpaPrevTracks = departingTracks;
+      pendingSpaPrevMseIds = departingMseIds;
+      pendingSpaTransitionAtMs = snap.timestampMs;
+      pendingSpaPrevPageBase = prevPageBase;
+      staleSpaMseSourceSeq = snap.mseSeq;
+      staleSpaVideoSrc = snap.videoSrc;
+      staleSpaDuration = snap.duration;
+      staleSpaCurrentTime = snap.currentTime;
+      mediaSwapBaseline = null;
+
+      // Immediately abort the departing video's scan, clear SkipController, and evict/retire
+      // its audio tracks so neither stale segments nor stale audio can leak into the next video.
+      cancelActiveRun();
+      retireDepartingMediaTracks({
+        departingTracks: pendingSpaPrevTracks,
+        departingMseIds: pendingSpaPrevMseIds,
+        prevPageBase,
+        nextPageBase,
+        transitionAtMs: pendingSpaTransitionAtMs,
+        permanentlyRetireMseIds: Boolean(
+          srcAlreadySwapped || mseSourceCreatedSeq !== staleSpaMseSourceSeq
+        ),
+      });
+      skipController.resetForNavigation();
+      resetMediaState();
+      currentMedia = null;
+      currentMediaKey = "";
+      currentMediaDuration = 0;
+    } else if (navTrigger && currentMediaKey) {
+      skipController.setNavigationSuspended(false);
     }
 
     if (!primary) {
-      if (pageChanged && currentMediaKey) {
-        cancelActiveRun();
+      if (pageChanged) {
+        detachMediaLifecycleListeners();
         sniffer.reset();
-        resetMediaState();
-        currentMedia = null;
+        retiredMseTrackIds.clear();
         currentMediaEl = null;
-        currentMediaKey = "";
-        currentMediaDuration = 0;
         wasAdBreakActive = false;
         skipController.setAdSuspended(false);
         skipController.resetForNavigation();
@@ -3446,7 +3861,7 @@ function bootstrap(): void {
     const src = primary.currentSrc || primary.src || undefined;
 
     // Wait for player to bind a media source or metadata before launching initial scan
-    if (!currentMediaKey && !src && dur <= 0 && primary.readyState === 0) {
+    if (!pageChanged && !currentMediaKey && !src && dur <= 0 && primary.readyState === 0) {
       return;
     }
 
@@ -3460,16 +3875,56 @@ function bootstrap(): void {
       src !== currentMedia?.sourceUrl;
     const majorDurationChange =
       dur > 5 && currentMediaDuration > 5 && Math.abs(dur - currentMediaDuration) > 3.5;
+    const blobSrcChangedAfterEnd =
+      Boolean(src && src.startsWith("blob:") && currentMedia?.sourceUrl && src !== currentMedia.sourceUrl) &&
+      (mediaEndedSinceActive ||
+        (latestPlaybackTime > 10 &&
+          primary.currentTime < 2 &&
+          mseSourceCreatedSeq > activeMediaBoundMseSeq));
+
+    const handleInPlaceMediaSwitch = (): void => {
+      const hadBaseline = mediaSwapBaseline !== null;
+      const snap = mediaSwapBaseline ?? captureCurrentNavSnapshot();
+      const departingTracks = selectDepartingTrackSignatures({
+        preNavTracks: snap.tracks,
+        usedByPrevVideo: activeMediaUsedTracks,
+        getTrackFirstObservedAt: (sig) => sniffer.getTrackFirstObservedAt(sig),
+        transitionAtMs: snap.timestampMs,
+        wasPreSwapped: !hadBaseline,
+      });
+      const departingMseIds = new Set<number>(activeMediaMseIds);
+      if (departingMseIds.size === 0 || hadBaseline) {
+        for (const id of snap.mseIds) {
+          departingMseIds.add(id);
+        }
+      }
+      mediaSwapBaseline = null;
+      cancelActiveRun();
+      retireDepartingMediaTracks({
+        departingTracks,
+        departingMseIds,
+        prevPageBase: "",
+        nextPageBase: "",
+        transitionAtMs: snap.timestampMs,
+        permanentlyRetireMseIds: true,
+      });
+      skipController.resetForNavigation();
+      resetMediaState();
+      currentMedia = null;
+      currentMediaKey = "";
+      currentMediaDuration = 0;
+      void analyzeCurrentMedia({ forceRefresh: false });
+    };
 
     // If the player re-mounted its <video> element on the exact same page/video (common during
     // framework hydration or fullscreen transitions), seamlessly re-attach without wiping scan state!
     if (primary !== currentMediaEl) {
-      if (directSrcChanged || majorDurationChange) {
-        sniffer.reset();
-        void analyzeCurrentMedia({ forceRefresh: false });
+      if (directSrcChanged || majorDurationChange || blobSrcChangedAfterEnd) {
+        handleInPlaceMediaSwitch();
         return;
       }
       currentMediaEl = primary;
+      attachMediaLifecycleListeners(primary);
       if (dur > 0 && currentMediaDuration === 0) {
         currentMediaDuration = dur;
         if (currentMedia) currentMedia = { ...currentMedia, duration: dur };
@@ -3482,7 +3937,7 @@ function bootstrap(): void {
     // Same <video> element on the same canonical page URL:
     // Ignore minor duration refinements (e.g. 0 -> actual or ±3.5s DASH manifest jitter)
     // so an active scan is never aborted mid-flight.
-    if (dur > 0 && currentMediaDuration === 0) {
+    if (dur > 0 && currentMediaDuration === 0 && !directSrcChanged && !blobSrcChangedAfterEnd) {
       currentMediaDuration = dur;
       if (currentMedia) {
         currentMedia = { ...currentMedia, duration: dur };
@@ -3490,14 +3945,20 @@ function bootstrap(): void {
       return;
     }
 
-    if (directSrcChanged || majorDurationChange) {
-      sniffer.reset();
-      void analyzeCurrentMedia({ forceRefresh: false });
+    if (directSrcChanged || majorDurationChange || blobSrcChangedAfterEnd) {
+      handleInPlaceMediaSwitch();
     }
   }
 
-  window.addEventListener("popstate", () => urlChangeDebouncer.schedule("pushState"));
-  window.addEventListener("hashchange", () => urlChangeDebouncer.schedule("pushState"));
+  const onBrowserHistoryNav = () => {
+    clearInPlaceSwapTimer();
+    if (currentMediaKey && buildCanonicalPageBase(window.location.href) !== currentPageBase) {
+      skipController.setNavigationSuspended(true);
+    }
+    urlChangeDebouncer.schedule("pushState");
+  };
+  window.addEventListener("popstate", onBrowserHistoryNav);
+  window.addEventListener("hashchange", onBrowserHistoryNav);
 
   const start = (): void => {
     void loadSettings()
@@ -3519,6 +3980,8 @@ function bootstrap(): void {
 
   window.addEventListener("beforeunload", () => {
     urlChangeDebouncer.cancel();
+    clearInPlaceSwapTimer();
+    detachMediaLifecycleListeners();
     if (mediaPollTimer !== null) {
       window.clearInterval(mediaPollTimer);
     }

@@ -32,6 +32,7 @@ export interface ObservedAudioStream {
   acceptRanges: string;
   status: number;
   observedAt: number;
+  requestStartedAt?: number;
 }
 
 export type StreamTrackVerdict = "unknown" | "audio" | "muxed" | "video_only";
@@ -390,14 +391,30 @@ function peekBoxType(bytes: Uint8Array, offset = 0): string {
   );
 }
 
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function appendMseFragmentRolling(
   track: MseAudioTrackBuffer,
   startSec: number,
   bytes: Uint8Array
 ): boolean {
-  const duplicate = track.fragments.some((f) => Math.abs(f.startSec - startSec) < 0.05);
-  if (duplicate) return false;
   if (bytes.byteLength > MAX_TRACK_BYTES) return false;
+
+  const existingIdx = track.fragments.findIndex((f) => Math.abs(f.startSec - startSec) < 0.05);
+  if (existingIdx >= 0) {
+    const existing = track.fragments[existingIdx];
+    if (bytesEqual(existing.bytes, bytes)) {
+      return false;
+    }
+    track.totalBytes = Math.max(0, track.totalBytes - existing.bytes.byteLength);
+    track.fragments.splice(existingIdx, 1);
+  }
 
   // Truly rolling memory bound: evict oldest fragments when full so long or high-bitrate
   // (e.g. lossless FLAC) streams never stop accepting incoming MSE fragments mid-video.
@@ -442,6 +459,11 @@ function ingestMseWebmChunk(
     const buf = work.buffer.slice(work.byteOffset, work.byteOffset + work.byteLength) as ArrayBuffer;
     const info = inspectWebmTracks(buf);
     if (info.initSegment) {
+      if (track.initSegment !== null && !bytesEqual(track.initSegment, info.initSegment)) {
+        track.fragments = [];
+        track.totalBytes = 0;
+        track.pendingBytes = new Uint8Array(0);
+      }
       track.initSegment = info.initSegment;
       track.timestampScaleNs = info.timestampScaleNs;
     } else {
@@ -690,6 +712,7 @@ interface TrackGroupState {
   usesQueryRange: boolean;
   hasExplicitAudioMime: boolean;
   hasExplicitAudioUrlHint: boolean;
+  firstObservedAt: number;
   observedChunkLengths: Set<number>;
   /** Mirror map keyed by origin+pathname -> latest clean URL + metadata. */
   mirrors: Map<
@@ -752,6 +775,7 @@ export class GenericMediaSniffer {
         usesQueryRange: queryRange,
         hasExplicitAudioMime: isAudioMime,
         hasExplicitAudioUrlHint: isAudioHint,
+        firstObservedAt: stream.requestStartedAt ?? stream.observedAt,
         observedChunkLengths: new Set<number>(),
         mirrors: new Map(),
         latestStream: stream,
@@ -952,6 +976,10 @@ export class GenericMediaSniffer {
     return Array.from(this.trackGroups.keys());
   }
 
+  public getTrackFirstObservedAt(signature: string): number | undefined {
+    return this.trackGroups.get(signature)?.firstObservedAt;
+  }
+
   public removeTrackSignatures(signatures: ReadonlySet<string>): void {
     if (signatures.size === 0) return;
     for (const sig of signatures) {
@@ -965,9 +993,24 @@ export class GenericMediaSniffer {
 
   public removeMseTracks(ids: ReadonlySet<number>): void {
     if (ids.size === 0) return;
+    let removedAny = false;
     for (const id of ids) {
-      this.mseTracks.delete(id);
+      if (this.mseTracks.delete(id)) {
+        removedAny = true;
+      }
     }
+    if (removedAny) {
+      this.mseObservedChunkSizes.clear();
+    }
+  }
+
+  public clearMseTrackFragments(sourceBufferId: number): void {
+    const track = this.mseTracks.get(sourceBufferId);
+    if (!track) return;
+    track.fragments = [];
+    track.rawChunks = [];
+    track.pendingBytes = new Uint8Array(0);
+    track.totalBytes = 0;
   }
 
   public clearMseTracks(): void {

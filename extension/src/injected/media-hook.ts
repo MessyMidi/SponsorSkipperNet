@@ -8,11 +8,12 @@
  * or relying on any platform-specific APIs.
  */
 
+import { MEDIA_HOOK_CHANNEL } from "../shared/messages";
 import { EXTENSION_GLOBAL_KEY } from "../shared/site-policy";
 
 declare const __SSN_EXTENSION_VERSION__: string | undefined;
 
-export const MEDIA_HOOK_CHANNEL = "SPONSOR_SKIPPER_NET_MEDIA_HOOK_V1";
+export { MEDIA_HOOK_CHANNEL };
 
 const AUDIO_MIME_REGEX =
   /^(audio\/(mp4|webm|mpeg|mp3|ogg|aac|flac|wav|x-m4a|mp4a)|application\/octet-stream)/i;
@@ -161,7 +162,7 @@ function installMainWorldMediaHook(): void {
 
   try {
     const version =
-      typeof __SSN_EXTENSION_VERSION__ === "string" ? __SSN_EXTENSION_VERSION__ : "1.3.0";
+      typeof __SSN_EXTENSION_VERSION__ === "string" ? __SSN_EXTENSION_VERSION__ : "1.3.1";
     const marker = Object.freeze({ active: true, version });
     if (!(EXTENSION_GLOBAL_KEY in win)) {
       Object.defineProperty(win, EXTENSION_GLOBAL_KEY, {
@@ -264,6 +265,7 @@ function installMainWorldMediaHook(): void {
         (typeof Request !== "undefined" && input instanceof Request ? input.method : "GET")
       ).toUpperCase();
       const reqRange = extractRequestRangeHeader(init, input) ?? extractQueryRangeParam(reqUrl);
+      const requestStartedAt = Date.now();
       const promise = origFetch(input, init);
 
       if (reqMethod === "GET" || reqMethod === "HEAD") {
@@ -287,6 +289,7 @@ function installMainWorldMediaHook(): void {
                 contentLength: contentLength ? Number.parseInt(contentLength, 10) : 0,
                 acceptRanges,
                 status: resp.status,
+                requestStartedAt,
                 timestamp: Date.now(),
               });
             }
@@ -302,7 +305,7 @@ function installMainWorldMediaHook(): void {
   if (typeof XMLHttpRequest !== "undefined" && XMLHttpRequest.prototype) {
     const xhrMetaMap = new WeakMap<
       XMLHttpRequest,
-      { url: string; method: string; requestRange: string; reported: boolean }
+      { url: string; method: string; requestRange: string; requestStartedAt: number; reported: boolean }
     >();
     const origOpen = XMLHttpRequest.prototype.open;
     const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
@@ -319,6 +322,7 @@ function installMainWorldMediaHook(): void {
         url: urlStr,
         method: String(method || "GET").toUpperCase(),
         requestRange: extractQueryRangeParam(urlStr) ?? "",
+        requestStartedAt: Date.now(),
         reported: false,
       });
       return (origOpen as (...args: unknown[]) => void).call(this, method, url, ...rest);
@@ -342,6 +346,7 @@ function installMainWorldMediaHook(): void {
     ): void {
       const meta = xhrMetaMap.get(this);
       if (meta) {
+        meta.requestStartedAt = Date.now();
         const reportXhr = (): void => {
           if (meta.reported) return;
           if (this.readyState < 2) return;
@@ -365,6 +370,7 @@ function installMainWorldMediaHook(): void {
                 contentLength: contentLength ? Number.parseInt(contentLength, 10) : 0,
                 acceptRanges,
                 status: this.status,
+                requestStartedAt: meta.requestStartedAt,
                 timestamp: Date.now(),
               });
             }
@@ -404,6 +410,11 @@ function installMainWorldMediaHook(): void {
           const first = seenPerfUrls.values().next().value;
           if (first) seenPerfUrls.delete(first);
         }
+        const now = Date.now();
+        const perfStart =
+          typeof performance !== "undefined" && Number.isFinite(performance.timeOrigin)
+            ? Math.min(now, Math.round(performance.timeOrigin + res.startTime))
+            : now;
         postHookMessage({
           kind: "NETWORK_AUDIO_URL",
           url,
@@ -414,7 +425,8 @@ function installMainWorldMediaHook(): void {
           contentLength: Math.max(0, res.encodedBodySize || res.transferSize || 0),
           acceptRanges: "",
           status: 200,
-          timestamp: Date.now(),
+          requestStartedAt: perfStart,
+          timestamp: now,
         });
       };
 
@@ -460,6 +472,13 @@ function installMainWorldMediaHook(): void {
         notifyIfChanged("replaceState");
         return res;
       };
+
+      window.addEventListener("popstate", () => {
+        lastHref = window.location.href;
+      });
+      window.addEventListener("hashchange", () => {
+        lastHref = window.location.href;
+      });
 
       // Also forward framework-level SPA navigation completion events (e.g. YouTube yt-navigate-finish)
       window.addEventListener("yt-navigate-finish", () => {

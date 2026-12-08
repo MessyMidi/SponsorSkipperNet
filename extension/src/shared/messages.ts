@@ -10,6 +10,7 @@ import type {
   TimeRange,
 } from "./types";
 
+export const MEDIA_HOOK_CHANNEL = "SPONSOR_SKIPPER_NET_MEDIA_HOOK_V1";
 export const BATTERY_PAUSE_MESSAGE = "Paused on battery power";
 
 export interface BatteryPauseState {

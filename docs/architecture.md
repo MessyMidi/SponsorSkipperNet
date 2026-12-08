@@ -9,7 +9,7 @@ flowchart LR
     M["HTML5 Video / Audio Page"] --> A["3-Tier Audio Acquisition<br/>Prefetch / MSE Tap / Live Web Audio"]
     A --> B["Offscreen Audio Frontend<br/>16 kHz Mono -> Kaldi 80-Mel Fbank<br/>+ LFR(7,6) + CMVN + 8-Dim Acoustic"]
     B --> C["Audio Encoder ONNX<br/>(WebGPU / WASM)"]
-    C --> D["SponsorSkipperNet v1.1 Head ONNX<br/>(4 Hz Temporal Localization)"]
+    C --> D["SponsorSkipperNet v1.2 Head ONNX<br/>(4 Hz Temporal Localization)"]
     D --> E["Streaming Stabilizer &<br/>Skip Engine"]
     E --> F["Heuristic Progress Bar Overlay<br/>+ Inline Fallback Bar + Undo Notice"]
 ```
@@ -35,13 +35,13 @@ To render color-coded segment markers across arbitrary web players without site-
 - Uses a two-tick `TimelineCorrelationTracker` to verify that candidate inner fill elements advance proportionally to `media.currentTime / media.duration`.
 - When a site renders a canvas-only or closed-ShadowDOM timeline that cannot be overlaid directly, gracefully draws a slim flush timeline bar along the bottom inside edge of the `<video>` element.
 
-## 3. Local ONNX Inference (`v1.1`)
+## 3. Local ONNX Inference (`v1.2`)
 
 Inference runs inside a Chromium Manifest V3 Offscreen Document (`extension/src/offscreen/index.ts`) using `onnxruntime-web` (WebGPU preferred, automatic CPU WASM SIMD fallback):
 
 1. **Audio Frontend (`extension/src/core/fbank.ts`)**: Resamples chunks to 16 kHz mono, computes Kaldi-compatible 80-bin Mel filterbanks (`25 ms` window / `10 ms` hop), applies LFR(`m=7, n=6`) and CMVN (`weights/sensevoice_cmvn.json`), and extracts 8-dimensional 4.0 Hz local acoustic cues (RMS, silence ratio, RMS-std, ZCR, low/high Mel energy, spectral flux, spectral contrast).
-2. **Audio Encoder (`sensevoice_encoder.onnx`, `28.85 MiB`)**: QAD-distilled 14-layer SANM encoder quantized with mixed-precision `MatMulNBits` (top-3 `tp_encoders` in 8-bit `block_size=128` symmetric, remaining 11 layers in 4-bit `block_size=64` symmetric; `0.9989` synthetic / `0.9935` real-audio cosine fidelity vs BF16), processed in 30s chunks with 2s overlap.
-3. **Temporal Localization Head (`sponsor_head.onnx`, `5.69 MiB`)**: 4.0 Hz 1D Temporal U-Net + 4-layer RoPE Conformer + ActionFormer boundary offset regression head (`d_model=256`, Stage-1 + Q4-QAT hybrid soup quantized to 4-bit `MatMulNBits`).
+2. **Audio Encoder (`sensevoice_encoder.onnx`, `28.85 MiB`)**: Stage-2 bit-exact Mixed-QAT distilled 14-layer SANM encoder quantized with mixed-precision `MatMulNBits` (top-3 `tp_encoders` in 8-bit `block_size=128` symmetric, remaining 11 layers in 4-bit `block_size=64` symmetric; `1.0000` real-audio quantization parity), processed in 30s chunks with 2s overlap.
+3. **Temporal Localization Head (`sponsor_head.onnx`, `5.76 MiB`)**: 4.0 Hz 1D Temporal U-Net + 5-layer SwiGLU RoPE Conformer + 10-channel symmetric/local-contrast cues + ActionFormer boundary offset regression head (`d_model=256`, Stage-1 + bit-exact Q4-QAT 50/50 hybrid soup quantized to 4-bit `MatMulNBits`, calibrated `T=1.8`).
 4. **Post-Processing (`extension/src/core/sponsor-decoder.ts`)**: Asymmetric hysteresis thresholding, double-boundary splitting, sub-step centroid peak snapping, and offset median consensus.
 
 ### ONNX Tensor Contract
@@ -75,7 +75,7 @@ Inference runs inside a Chromium Manifest V3 Offscreen Document (`extension/src/
 │   └── tests/              # Vitest unit, heuristic & DSP parity tests
 ├── inference/              # Standalone pure-NumPy + ONNX Runtime CLI (`predict.py`)
 ├── training/               # JSONL-manifest PyTorch training, Model Soup & ONNX export
-├── weights/                # Pretrained `v1.1` ONNX weights & metadata
+├── weights/                # Pretrained `v1.2` ONNX weights & metadata
 ├── scripts/                # `sync-weights.mjs` helper
 ├── MODEL_CARD.md           # Full model card & benchmarks
 └── .github/workflows/      # CI tests & tagged GitHub Releases

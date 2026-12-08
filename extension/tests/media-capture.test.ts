@@ -537,4 +537,59 @@ describe("media-sniffer & live-audio-capture", () => {
     expect(refreshed.isNewMirror).toBe(true);
     expect(sniffer.getMirrorUrlsForTrack(first.signature)[0]).toContain("sig=new");
   });
+
+  it("replaces differing MSE fragments on reused SourceBuffers and clears chunk-size correlation on removal", () => {
+    const makeInit = (timescale: number): Uint8Array => {
+      const mdhdPayload = new Uint8Array(24);
+      new DataView(mdhdPayload.buffer).setUint32(12, timescale, false);
+      const ftyp = makeBox("ftyp", new Uint8Array(8));
+      const moov = makeBox("moov", makeBox("trak", makeBox("mdia", makeBox("mdhd", mdhdPayload))));
+      const out = new Uint8Array(ftyp.length + moov.length);
+      out.set(ftyp, 0);
+      out.set(moov, ftyp.length);
+      return out;
+    };
+    const makeFragWithFill = (sec: number, fillByte: number): Uint8Array => {
+      const tfdt = new Uint8Array(8);
+      new DataView(tfdt.buffer).setUint32(4, Math.round(sec * 1000), false);
+      const moof = makeBox("moof", makeBox("traf", makeBox("tfdt", tfdt)));
+      const mdat = makeBox("mdat", new Uint8Array(32).fill(fillByte));
+      const out = new Uint8Array(moof.length + mdat.length);
+      out.set(moof, 0);
+      out.set(mdat, moof.length);
+      return out;
+    };
+
+    const sniffer = new GenericMediaSniffer();
+    const identicalInit = makeInit(1000);
+    sniffer.recordMseChunk(5, "audio/mp4", identicalInit);
+    expect(sniffer.recordMseChunk(5, "audio/mp4", makeFragWithFill(0, 0x11)).addedFragments).toBe(1);
+    expect(sniffer.recordMseChunk(5, "audio/mp4", makeFragWithFill(0, 0x11)).addedFragments).toBe(0);
+
+    sniffer.recordMseChunk(5, "audio/mp4", identicalInit);
+    expect(sniffer.recordMseChunk(5, "audio/mp4", makeFragWithFill(0, 0x22)).addedFragments).toBe(1);
+    const track = sniffer.getPrimaryMseTrack()!;
+    expect(track.fragments).toHaveLength(1);
+    expect(track.fragments[0].bytes[track.fragments[0].bytes.length - 1]).toBe(0x22);
+
+    sniffer.clearMseTrackFragments(5);
+    expect(track.initSegment).not.toBeNull();
+    expect(track.fragments).toHaveLength(0);
+    expect(track.totalBytes).toBe(0);
+
+    sniffer.recordMseChunk(6, "audio/mp4", new Uint8Array(4096));
+    sniffer.recordNetworkAudio({
+      url: "https://cdn.example.com/old-audio-128k.m4s",
+      contentType: "video/mp4",
+      requestRange: "bytes=0-4095",
+      contentRange: "bytes 0-4095/500000",
+      contentLength: 4096,
+      acceptRanges: "bytes",
+      status: 206,
+      observedAt: 1000,
+    });
+    expect(sniffer.getRankedAudioCandidates()[0].mseSizeMatches).toBe(1);
+    sniffer.removeMseTracks(new Set([6]));
+    expect(sniffer.getRankedAudioCandidates()[0].mseSizeMatches).toBe(0);
+  });
 });
