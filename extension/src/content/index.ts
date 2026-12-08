@@ -124,6 +124,7 @@ const SIDX_PROBE_BYTES = 65536;
 const MAX_SIDX_BATCHES = 240;
 const MAX_SIDX_HEADER_BYTES = 2 * 1024 * 1024;
 const URL_CHANGE_DEBOUNCE_MS = 450;
+const IN_PLACE_SWAP_URL_GRACE_MS = 1_200;
 const MAX_SLICE_RETRY_ATTEMPTS = 3;
 const MAX_CONSECUTIVE_SLICE_FAILURES = 4;
 const TIER1_GAP_RETRY_COOLDOWN_MS = 15_000;
@@ -796,8 +797,6 @@ function bootstrap(): void {
   let staleSpaCurrentTime = 0;
   let pendingSpaPrevTracks = new Set<string>();
   let pendingSpaPrevMseIds = new Set<number>();
-  let pendingSpaTransitionAtMs = 0;
-  let pendingSpaPrevPageBase = "";
   let isInitializingMedia = false;
   let currentSegments: SponsorSegment[] = [];
   let scannedRanges: TimeRange[] = [];
@@ -943,6 +942,18 @@ function bootstrap(): void {
       window.clearTimeout(inPlaceSwapTimer);
       inPlaceSwapTimer = null;
     }
+  }
+
+  function scheduleInPlaceMediaCheck(): void {
+    if (inPlaceSwapTimer !== null) return;
+
+    const snapshot = mediaSwapBaseline ?? captureCurrentNavSnapshot();
+    skipController.setNavigationSuspended(true);
+    inPlaceSwapTimer = window.setTimeout(() => {
+      inPlaceSwapTimer = null;
+      if (urlChangeDebouncer.hasPending()) return;
+      checkMediaPresence(undefined, snapshot);
+    }, IN_PLACE_SWAP_URL_GRACE_MS);
   }
 
   function cancelActiveRun(): { gen: number; signal: AbortSignal } {
@@ -1125,14 +1136,7 @@ function bootstrap(): void {
           clearInPlaceSwapTimer();
           checkMediaPresence();
         } else if (majorDurJump || blobChangedAfterEnd) {
-          // Wait briefly for an imminent SPA history.pushState before treating this as a
-          // same-URL in-place playlist switch so we never start a duplicate scan under the old URL.
-          clearInPlaceSwapTimer();
-          inPlaceSwapTimer = window.setTimeout(() => {
-            inPlaceSwapTimer = null;
-            if (urlChangeDebouncer.hasPending() || isInitializingMedia) return;
-            checkMediaPresence();
-          }, 350);
+          scheduleInPlaceMediaCheck();
         } else {
           // Benign same-video reload (e.g. quality switch): update sourceUrl and re-arm skipping.
           clearInPlaceSwapTimer();
@@ -1182,19 +1186,23 @@ function bootstrap(): void {
       }
     }
 
-    if (params.departingMseIds.size > 0) {
-      const curIds = sniffer.getObservedMseTrackIds();
-      const hasNewerMseTrack = curIds.some((id) => !params.departingMseIds.has(id));
-      if (params.permanentlyRetireMseIds || hasNewerMseTrack) {
-        sniffer.removeMseTracks(params.departingMseIds);
-        for (const id of params.departingMseIds) {
-          retiredMseTrackIds.add(id);
-        }
-      } else {
-        for (const id of params.departingMseIds) {
-          sniffer.clearMseTrackFragments(id);
-        }
+    retireMseTracks(params.departingMseIds, params.permanentlyRetireMseIds);
+  }
+
+  function retireMseTracks(ids: ReadonlySet<number>, permanentlyRetire: boolean): void {
+    if (ids.size === 0) return;
+
+    const hasNewerMseTrack = sniffer.getObservedMseTrackIds().some((id) => !ids.has(id));
+    if (permanentlyRetire || hasNewerMseTrack) {
+      sniffer.removeMseTracks(ids);
+      for (const id of ids) {
+        retiredMseTrackIds.add(id);
       }
+      return;
+    }
+
+    for (const id of ids) {
+      sniffer.clearMseTrackFragments(id);
     }
   }
 
@@ -2974,7 +2982,7 @@ function bootstrap(): void {
    * windows and prepends 1 left-overlap fragment for seamless codec/encoder boundary context.
    */
   async function flushMseCapturedFragments(gen: number, signal: AbortSignal): Promise<boolean> {
-    if (isStale(gen, signal)) {
+    if (isStale(gen, signal) || inPlaceSwapTimer !== null) {
       return false;
     }
     if (isPrefetchRunning || isMseFlushRunning || fatalErrorEncountered) {
@@ -3217,7 +3225,9 @@ function bootstrap(): void {
         emitWindowSec: 12,
         overlapSec: 2,
         onPcmWindow: (win: LivePcmWindow) => {
-          if (isStale(gen, signal) || fatalErrorEncountered || isPrefetchRunning) return;
+          if (isStale(gen, signal) || fatalErrorEncountered || isPrefetchRunning || inPlaceSwapTimer !== null) {
+            return;
+          }
           void encodeAndPredictSlice({
             gen,
             signal,
@@ -3624,14 +3634,9 @@ function bootstrap(): void {
         staleSpaVideoSrc = "";
         staleSpaDuration = 0;
 
-        const savedPrevTracks = new Set(pendingSpaPrevTracks);
         const savedPrevMseIds = new Set(pendingSpaPrevMseIds);
-        const savedTransitionAtMs = pendingSpaTransitionAtMs || Date.now();
-        const savedPrevPageBase = pendingSpaPrevPageBase;
         pendingSpaPrevTracks.clear();
         pendingSpaPrevMseIds.clear();
-        pendingSpaTransitionAtMs = 0;
-        pendingSpaPrevPageBase = "";
 
         const nextSrcAfterWait = mediaEl.currentSrc || mediaEl.src || "";
         const srcDefinitelySwapped = Boolean(
@@ -3639,14 +3644,9 @@ function bootstrap(): void {
             (prevSpaSrc && nextSrcAfterWait && nextSrcAfterWait !== prevSpaSrc) ||
             mseSourceCreatedSeq !== staleSpaMseSourceSeq
         );
-        retireDepartingMediaTracks({
-          departingTracks: savedPrevTracks,
-          departingMseIds: savedPrevMseIds,
-          prevPageBase: savedPrevPageBase,
-          nextPageBase: buildCanonicalPageBase(window.location.href),
-          transitionAtMs: savedTransitionAtMs,
-          permanentlyRetireMseIds: srcDefinitelySwapped,
-        });
+        // Network tracks were retired when navigation began. The incoming player
+        // may have announced a valid request for one of those tracks while we waited.
+        retireMseTracks(savedPrevMseIds, srcDefinitelySwapped);
       }
 
       if (isPlatformAdBreakActive(mediaEl)) {
@@ -3954,7 +3954,7 @@ function bootstrap(): void {
       // Never launch a concurrent Tier-1 upgrade against the departing video while a URL
       // transition is debouncing, `<video>` has already emptied, or `analyzeCurrentMedia` is
       // still initializing the next media session.
-      if (urlChangeDebouncer.hasPending() || isInitializingMedia || mediaSwapBaseline !== null) {
+      if (urlChangeDebouncer.hasPending() || isInitializingMedia || mediaSwapBaseline !== null || inPlaceSwapTimer !== null) {
         return;
       }
 
@@ -4000,7 +4000,7 @@ function bootstrap(): void {
       if (res.hasInit || res.addedFragments > 0) {
         notifyStreamArrival();
       }
-      if (urlChangeDebouncer.hasPending() || isInitializingMedia || mediaSwapBaseline !== null) {
+      if (urlChangeDebouncer.hasPending() || isInitializingMedia || mediaSwapBaseline !== null || inPlaceSwapTimer !== null) {
         return;
       }
       if (
@@ -4210,8 +4210,6 @@ function bootstrap(): void {
 
       pendingSpaPrevTracks = departingTracks;
       pendingSpaPrevMseIds = departingMseIds;
-      pendingSpaTransitionAtMs = snap.timestampMs;
-      pendingSpaPrevPageBase = prevPageBase;
       staleSpaMseSourceSeq = snap.mseSeq;
       staleSpaVideoSrc = snap.videoSrc;
       staleSpaDuration = snap.duration;
@@ -4226,7 +4224,7 @@ function bootstrap(): void {
         departingMseIds: pendingSpaPrevMseIds,
         prevPageBase,
         nextPageBase,
-        transitionAtMs: pendingSpaTransitionAtMs,
+        transitionAtMs: snap.timestampMs,
         permanentlyRetireMseIds: Boolean(
           srcAlreadySwapped || mseSourceCreatedSeq !== staleSpaMseSourceSeq
         ),
@@ -4299,9 +4297,17 @@ function bootstrap(): void {
           primary.currentTime < 2 &&
           mseSourceCreatedSeq > activeMediaBoundMseSeq));
 
+    const settledInPlaceSwap = navTrigger === undefined ? preNavSnapshot : undefined;
     const handleInPlaceMediaSwitch = (): void => {
+      // A player can swap the source before changing the page URL. Let the
+      // navigation handler consume the old snapshot instead of starting twice.
+      if (!settledInPlaceSwap) {
+        scheduleInPlaceMediaCheck();
+        return;
+      }
+
       const hadBaseline = mediaSwapBaseline !== null;
-      const snap = mediaSwapBaseline ?? captureCurrentNavSnapshot();
+      const snap = mediaSwapBaseline ?? settledInPlaceSwap;
       const departingTracks = selectDepartingTrackSignatures({
         preNavTracks: snap.tracks,
         usedByPrevVideo: activeMediaUsedTracks,
@@ -4364,6 +4370,9 @@ function bootstrap(): void {
 
     if (directSrcChanged || majorDurationChange || blobSrcChangedAfterEnd) {
       handleInPlaceMediaSwitch();
+    } else if (settledInPlaceSwap) {
+      mediaSwapBaseline = null;
+      skipController.setNavigationSuspended(false);
     }
   }
 
