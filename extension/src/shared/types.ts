@@ -54,6 +54,7 @@ export interface MediaIdentity {
 export type InferenceBackendPreference = "auto" | "webgpu" | "wasm";
 export type ActiveInferenceBackend = "webgpu" | "wasm" | "unknown";
 export type ComputeThrottleMode = "full" | "quiet" | "eco" | "custom";
+export type UiLanguagePreference = "auto" | "zh_CN" | "en";
 
 export interface InferencePacingHint {
   /** Target realtime multiplier (e.g. 5 = 5x realtime). 0 means unlimited. */
@@ -90,6 +91,8 @@ export interface CustomHeadInfo {
 
 export interface ExtensionSettings {
   enabled: boolean;
+  /** UI language preference ("auto" follows browser UI locale). */
+  uiLanguage: UiLanguagePreference;
   /** Persisted non-default hostnames explicitly enabled by the user. */
   enabledSites: string[];
   inferenceBackend: InferenceBackendPreference;

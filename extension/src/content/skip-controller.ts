@@ -321,6 +321,7 @@ export class SkipController {
     const prevAdvance = this.settings.advanceSkipNotice;
     const prevMode = this.settings.noticeVisibilityMode;
     const prevDur = this.settings.skipNoticeDurationSec;
+    const prevLang = this.settings.uiLanguage;
     this.settings = settings;
     this.refreshOverlays();
 
@@ -344,7 +345,11 @@ export class SkipController {
       }
     }
 
-    if (prevMode !== settings.noticeVisibilityMode || prevDur !== settings.skipNoticeDurationSec) {
+    if (
+      prevMode !== settings.noticeVisibilityMode ||
+      prevDur !== settings.skipNoticeDurationSec ||
+      prevLang !== settings.uiLanguage
+    ) {
       for (const notice of this.notices.values()) {
         this.presentNotice(notice);
       }

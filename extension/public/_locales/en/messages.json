@@ -1,0 +1,692 @@
+{
+  "extName": {
+    "message": "SponsorSkipperNet",
+    "description": "Extension display name"
+  },
+  "extShortName": {
+    "message": "SponsorSkipperNet",
+    "description": "Extension short name"
+  },
+  "extDescription": {
+    "message": "100% local AI audio detection to automatically skip sponsor reads, intros, outros, and promos.",
+    "description": "Extension short description"
+  },
+  "headerMasterToggleTitle": {
+    "message": "Enable or pause SponsorSkipperNet globally"
+  },
+  "tabCurrentMedia": {
+    "message": "Current Media"
+  },
+  "tabSettings": {
+    "message": "Settings"
+  },
+  "siteDisabledByDefaultBadge": {
+    "message": "Disabled by default"
+  },
+  "siteDisabledBySiteBadge": {
+    "message": "Disabled by site"
+  },
+  "siteDisabledDefaultDesc": {
+    "message": "SponsorSkipperNet is enabled by default only on $1. Other websites are disabled until you opt in."
+  },
+  "siteDisabledBySiteDesc": {
+    "message": "$1 has disabled SponsorSkipperNet on this page."
+  },
+  "siteEnableDefaultBtn": {
+    "message": "Enable on this site"
+  },
+  "siteEnableHostBtn": {
+    "message": "Enable on $1"
+  },
+  "siteDisabledBySiteBtn": {
+    "message": "Disabled by site"
+  },
+  "siteUntestedBadge": {
+    "message": "Untested"
+  },
+  "siteUntestedTitle": {
+    "message": "Untested website — enabled manually"
+  },
+  "siteDisableBtn": {
+    "message": "Disable"
+  },
+  "siteDefaultBadge": {
+    "message": "Default"
+  },
+  "siteRemoveBtn": {
+    "message": "Remove"
+  },
+  "toastSiteDisabled": {
+    "message": "Disabled on $1"
+  },
+  "modalUntestedBadge": {
+    "message": "Untested Website"
+  },
+  "modalUntestedTitle": {
+    "message": "Enable on this website?"
+  },
+  "modalUntestedBody": {
+    "message": "SponsorSkipperNet has not been tested on $1. While it may work on standard HTML5 players, it could fail to detect segments, misfire, or interfere with playback. Use at your own risk."
+  },
+  "modalSiteWarnBadge": {
+    "message": "⚠ Not Recommended by Site"
+  },
+  "modalSiteWarnTitle": {
+    "message": "This site does not recommend SponsorSkipperNet"
+  },
+  "modalSiteWarnLead": {
+    "message": "$1 recommends not using SponsorSkipperNet on this page."
+  },
+  "modalSiteWarnBody": {
+    "message": "Enabling SponsorSkipperNet here may interfere with playback or site features. Continue only if you still want to enable it."
+  },
+  "modalCancelBtn": {
+    "message": "Cancel"
+  },
+  "modalEnableAnywayBtn": {
+    "message": "Enable Anyway"
+  },
+  "emptyNoMediaTitle": {
+    "message": "No video or audio detected"
+  },
+  "emptyNoMediaDesc": {
+    "message": "Open any page with a video or audio player."
+  },
+  "emptyOpenYoutubeDesc": {
+    "message": "Open youtube.com (or an enabled site) with a video or audio player."
+  },
+  "emptyWaitingMediaDesc": {
+    "message": "Waiting for a video or audio player. If media was already loaded, try reloading the page."
+  },
+  "mediaTitleFallback": {
+    "message": "HTML5 Media"
+  },
+  "mediaHostFallback": {
+    "message": "Local Media"
+  },
+  "statusWaitingLocalScan": {
+    "message": "Waiting for local scan"
+  },
+  "btnRescan": {
+    "message": "Re-scan"
+  },
+  "segmentsHeaderTitle": {
+    "message": "Detected Segments ($1)"
+  },
+  "segmentsSavedBadge": {
+    "message": "Save $1s"
+  },
+  "segmentsEmpty": {
+    "message": "No skippable segments detected"
+  },
+  "segmentSeekTooltip": {
+    "message": "Seek to segment start"
+  },
+  "segmentFallbackReason": {
+    "message": "Detected by local SponsorSkipperNet"
+  },
+  "segmentLocalAiConfidence": {
+    "message": "Local AI confidence $1%"
+  },
+  "segmentConfidenceLabel": {
+    "message": "Confidence $1%"
+  },
+  "segmentSeekHereBtn": {
+    "message": "Seek Here"
+  },
+  "metricsScanned": {
+    "message": "Scanned $1 / $2"
+  },
+  "metricsInference": {
+    "message": "Inference $1"
+  },
+  "statsAriaLabel": {
+    "message": "Statistics"
+  },
+  "statsTitle": {
+    "message": "Stats"
+  },
+  "statsSubtitle": {
+    "message": "$1 scanned · $2 compute"
+  },
+  "statsScannedTooltip": {
+    "message": "Total audio analyzed"
+  },
+  "statsScannedLabel": {
+    "message": "Scanned"
+  },
+  "statsSegmentsTooltip": {
+    "message": "Total segments detected"
+  },
+  "statsSegmentsLabel": {
+    "message": "Segments"
+  },
+  "statsSavedTooltip": {
+    "message": "Total playback time skipped"
+  },
+  "statsSavedLabel": {
+    "message": "Time Saved"
+  },
+  "phaseDetectingMedia": {
+    "message": "Detecting Media"
+  },
+  "phaseLoadingModel": {
+    "message": "Loading Model"
+  },
+  "phaseFetchingAudio": {
+    "message": "Prefetching Audio"
+  },
+  "phaseScanningLocal": {
+    "message": "Scanning Locally"
+  },
+  "phaseBuffered": {
+    "message": "Buffered Ahead"
+  },
+  "phaseListeningLive": {
+    "message": "Live Capture"
+  },
+  "phaseReady": {
+    "message": "Scan Complete"
+  },
+  "phaseDisabled": {
+    "message": "Paused"
+  },
+  "phasePausedOnBattery": {
+    "message": "Paused on battery power"
+  },
+  "phaseError": {
+    "message": "Error"
+  },
+  "phaseIdle": {
+    "message": "Idle"
+  },
+  "modePrefetch": {
+    "message": "Prefetch"
+  },
+  "modeMse": {
+    "message": "MSE Tap"
+  },
+  "modeDirect": {
+    "message": "Direct Stream"
+  },
+  "modeLive": {
+    "message": "Live Tap"
+  },
+  "modeCache": {
+    "message": "Cache"
+  },
+  "pillError": {
+    "message": "Error"
+  },
+  "pillCache": {
+    "message": "Cache"
+  },
+  "pillLoading": {
+    "message": "Loading"
+  },
+  "actionAuto": {
+    "message": "Auto Skip"
+  },
+  "actionManual": {
+    "message": "Manual Prompt"
+  },
+  "actionOverlay": {
+    "message": "Overlay Only"
+  },
+  "actionDisabled": {
+    "message": "Disabled"
+  },
+  "actionShortAuto": {
+    "message": "Auto Skip"
+  },
+  "actionShortManual": {
+    "message": "Manual"
+  },
+  "actionShortOverlay": {
+    "message": "Overlay"
+  },
+  "actionShortDisabled": {
+    "message": "Off"
+  },
+  "catSponsorName": {
+    "message": "Sponsor / Paid Promotion"
+  },
+  "catSponsorShort": {
+    "message": "Sponsor"
+  },
+  "catSponsorDesc": {
+    "message": "Paid endorsements, sponsored ad reads, product placements, and promo codes"
+  },
+  "catSelfpromoName": {
+    "message": "Self-Promotion"
+  },
+  "catSelfpromoShort": {
+    "message": "Self-Promo"
+  },
+  "catSelfpromoDesc": {
+    "message": "Creator merchandise, paid courses, newsletters, or channel membership plugs"
+  },
+  "catInteractionName": {
+    "message": "Interaction Reminder"
+  },
+  "catInteractionShort": {
+    "message": "Interaction"
+  },
+  "catInteractionDesc": {
+    "message": "Calls to like, subscribe, comment, share, or enable notifications"
+  },
+  "catIntroName": {
+    "message": "Intro / Intermission"
+  },
+  "catIntroShort": {
+    "message": "Intro"
+  },
+  "catIntroDesc": {
+    "message": "Long opening sequences, bumpers, or non-content warm-up chatter"
+  },
+  "catOutroName": {
+    "message": "Outro / Endcards"
+  },
+  "catOutroShort": {
+    "message": "Outro"
+  },
+  "catOutroDesc": {
+    "message": "Closing credits, thank-you rolls, next-episode teasers, and end screens"
+  },
+  "settingsInferencePower": {
+    "message": "Inference & Power"
+  },
+  "settingsBackendLabel": {
+    "message": "Backend"
+  },
+  "settingsBackendAuto": {
+    "message": "Auto (Prefer WebGPU)"
+  },
+  "settingsBackendWebgpu": {
+    "message": "WebGPU Only"
+  },
+  "settingsBackendWasm": {
+    "message": "CPU WASM Only"
+  },
+  "settingsBackendChecking": {
+    "message": "Checking..."
+  },
+  "backendReady": {
+    "message": "Ready"
+  },
+  "backendPartial": {
+    "message": "Partial"
+  },
+  "backendIdle": {
+    "message": "Idle"
+  },
+  "backendUninitialized": {
+    "message": "Uninitialized"
+  },
+  "backendErrorPrefix": {
+    "message": "Error: $1"
+  },
+  "settingsComputeLimitLabel": {
+    "message": "Compute Limit"
+  },
+  "settingsThrottleFull": {
+    "message": "Full Speed (Default)"
+  },
+  "settingsThrottleQuiet": {
+    "message": "Quiet / Balanced (~5× realtime, ≤20% duty)"
+  },
+  "settingsThrottleEco": {
+    "message": "Ultra-Quiet / Eco (CPU WASM, ~3× realtime)"
+  },
+  "settingsThrottleCustom": {
+    "message": "Custom Limit"
+  },
+  "throttleHintFull": {
+    "message": "No pacing delay; scans the full video as fast as possible."
+  },
+  "throttleHintQuiet": {
+    "message": "Paces between 30s chunks (~5× realtime, ≤20% duty) to keep GPU/PSU fans quiet with zero accuracy loss."
+  },
+  "throttleHintEco": {
+    "message": "Uses single-thread CPU WASM (~3× realtime, ≤25% duty) so your discrete GPU stays completely asleep."
+  },
+  "throttleHintCustom": {
+    "message": "Set your own speed cap (0 = unlimited) and active compute duty cycle between 30s chunks."
+  },
+  "settingsSpeedCapLabel": {
+    "message": "Speed Cap (×, 0=off)"
+  },
+  "settingsMaxDutyLabel": {
+    "message": "Max Duty (%)"
+  },
+  "settingsScanLookaheadLabel": {
+    "message": "Scan Lookahead"
+  },
+  "settingsLookaheadFull": {
+    "message": "Full Video (Default · Best accuracy)"
+  },
+  "settingsLookaheadMin": {
+    "message": "$1 min ahead of playback"
+  },
+  "settingsPauseWhenVideoPaused": {
+    "message": "Pause scan while video is paused"
+  },
+  "settingsPauseWhenVideoPausedTitle": {
+    "message": "Pause background scanning while the video is paused once at least 3 minutes ahead are buffered."
+  },
+  "settingsWebgpuLowPower": {
+    "message": "Prefer low-power GPU (WebGPU)"
+  },
+  "settingsWebgpuLowPowerTitle": {
+    "message": "Request a low-power WebGPU adapter (e.g. integrated GPU on dual-GPU laptops or desktops)."
+  },
+  "settingsThresholds": {
+    "message": "Thresholds"
+  },
+  "settingsSponsorThreshold": {
+    "message": "Sponsor"
+  },
+  "settingsPresetHighRecall": {
+    "message": "High Recall (0.80)"
+  },
+  "settingsPresetRecommended": {
+    "message": "Recommended (0.85)"
+  },
+  "settingsPresetStrict": {
+    "message": "Strict (0.90)"
+  },
+  "settingsOtherThreshold": {
+    "message": "Other Categories"
+  },
+  "settingsSkipRules": {
+    "message": "Skip Rules"
+  },
+  "settingsDetectionHead": {
+    "message": "Detection Head"
+  },
+  "headBuiltinDefault": {
+    "message": "Built-in SponsorSkipperNet v1.2"
+  },
+  "headBuiltinPrefix": {
+    "message": "Built-in "
+  },
+  "headCustomPrefix": {
+    "message": "Custom: $1"
+  },
+  "btnImportModel": {
+    "message": "Import Model (.onnx)"
+  },
+  "btnReset": {
+    "message": "Reset"
+  },
+  "headValidating": {
+    "message": "Validating and loading custom ONNX head..."
+  },
+  "settingsSiteAccess": {
+    "message": "Site Access"
+  },
+  "settingsSiteAccessHint": {
+    "message": "Enabled by default on youtube.com. Other sites are disabled until you opt in and stay saved here."
+  },
+  "settingsSkipNotices": {
+    "message": "Skip Notices"
+  },
+  "settingsShowSkipNotice": {
+    "message": "Show notice on auto-skip"
+  },
+  "settingsShowSkipNoticeTitle": {
+    "message": "Show a bottom-right card when an automatic skip triggers so you can Undo with one click or Enter."
+  },
+  "settingsAdvanceSkipNotice": {
+    "message": "Preview notice before auto-skip"
+  },
+  "settingsAdvanceSkipNoticeTitle": {
+    "message": "Show a countdown notice shortly before an automatic skip so you can cancel it in advance."
+  },
+  "settingsNoticeStyleLabel": {
+    "message": "Notice Style"
+  },
+  "settingsNoticeStyleFadedAuto": {
+    "message": "Faded & compact for auto-skip (Default)"
+  },
+  "settingsNoticeStyleFadedAll": {
+    "message": "Faded & compact for all notices"
+  },
+  "settingsNoticeStyleMiniAuto": {
+    "message": "Compact for auto-skip"
+  },
+  "settingsNoticeStyleMiniAll": {
+    "message": "Compact for all notices"
+  },
+  "settingsNoticeStyleFull": {
+    "message": "Full size (expanded details)"
+  },
+  "settingsPreviewLeadLabel": {
+    "message": "Preview Lead (sec)"
+  },
+  "settingsUndoNoticeLabel": {
+    "message": "Undo Notice (sec)"
+  },
+  "settingsGeneral": {
+    "message": "General"
+  },
+  "settingsUiLanguageLabel": {
+    "message": "Language"
+  },
+  "settingsUiLanguageAuto": {
+    "message": "Auto (Browser)"
+  },
+  "settingsUiLanguageZhCn": {
+    "message": "简体中文"
+  },
+  "settingsUiLanguageEn": {
+    "message": "English"
+  },
+  "settingsEnableExtension": {
+    "message": "Enable extension"
+  },
+  "settingsPauseOnBattery": {
+    "message": "Pause on battery power"
+  },
+  "settingsPauseOnBatteryTitle": {
+    "message": "Pause scanning and sponsor skipping on battery power. Resume automatically when plugged in."
+  },
+  "settingsAutoAnalyze": {
+    "message": "Auto-scan on page open"
+  },
+  "settingsSpeculativePrefetch": {
+    "message": "Prefetch audio ahead of playback"
+  },
+  "settingsSkipOnSeek": {
+    "message": "Auto-skip on manual seek"
+  },
+  "settingsCacheTtlLabel": {
+    "message": "Cache TTL (hours)"
+  },
+  "btnSaveSettings": {
+    "message": "Save Settings"
+  },
+  "btnClearCache": {
+    "message": "Clear Cache"
+  },
+  "btnResetStats": {
+    "message": "Reset Stats"
+  },
+  "toastInvalidOnnx": {
+    "message": "Please select a valid .onnx file"
+  },
+  "toastInvalidHeadReverted": {
+    "message": "Invalid custom head; reverted to built-in"
+  },
+  "toastCustomHeadLoaded": {
+    "message": "Loaded custom ONNX head and cleared old cache"
+  },
+  "toastImportFailed": {
+    "message": "Import failed: $1"
+  },
+  "toastBuiltinHeadRestored": {
+    "message": "Restored built-in SponsorSkipperNet head"
+  },
+  "toastRestoreHeadFailed": {
+    "message": "Failed to restore built-in head"
+  },
+  "toastSettingsSaved": {
+    "message": "Settings saved"
+  },
+  "toastCacheCleared": {
+    "message": "Local prediction cache cleared"
+  },
+  "toastClearCacheFailed": {
+    "message": "Failed to clear cache"
+  },
+  "toastStatsReset": {
+    "message": "Local stats reset"
+  },
+  "toastResetStatsFailed": {
+    "message": "Failed to reset stats"
+  },
+  "statusDisabledOnSite": {
+    "message": "Disabled on $1"
+  },
+  "statusPausedGlobally": {
+    "message": "SponsorSkipperNet is paused"
+  },
+  "statusLocalModelUnavailable": {
+    "message": "Local model unavailable"
+  },
+  "statusThrottleQuiet": {
+    "message": "Quiet"
+  },
+  "statusThrottleEco": {
+    "message": "Eco"
+  },
+  "statusThrottleCustom": {
+    "message": "Custom"
+  },
+  "statusScanningWithDetails": {
+    "message": "Scanning locally ($1)..."
+  },
+  "statusScanning": {
+    "message": "Scanning locally..."
+  },
+  "statusPausedWhileVideoPausedBuffered": {
+    "message": "Paused while video is paused ($1m buffered)"
+  },
+  "statusPausedWhileVideoPaused": {
+    "message": "Paused while video is paused"
+  },
+  "statusBufferedWithThrottle": {
+    "message": "Buffered $1m ahead ($2) · waiting for playback"
+  },
+  "statusBuffered": {
+    "message": "Buffered $1m ahead · waiting for playback"
+  },
+  "statusPartialSegmentsOne": {
+    "message": "Scanned $1 / $2 · 1 segment"
+  },
+  "statusPartialSegmentsMany": {
+    "message": "Scanned $1 / $2 · $3 segments"
+  },
+  "statusPartialNoSponsors": {
+    "message": "Scanned $1 / $2 · No sponsors yet"
+  },
+  "statusCachedPrefix": {
+    "message": "Cached locally"
+  },
+  "statusFullScanPrefix": {
+    "message": "Full scan complete"
+  },
+  "statusReadySegmentsOne": {
+    "message": "$1 · 1 segment"
+  },
+  "statusReadySegmentsMany": {
+    "message": "$1 · $2 segments"
+  },
+  "statusReadyNoSponsors": {
+    "message": "$1 · No sponsors detected"
+  },
+  "statusProbingAudio": {
+    "message": "Probing audio stream for local scan..."
+  },
+  "statusLiveCaptureActive": {
+    "message": "Live local audio capture active..."
+  },
+  "statusLiveScanning": {
+    "message": "Live scanning ($1%) · $2 segments"
+  },
+  "statusWaitingPlaybackOrStream": {
+    "message": "Waiting for playback or audio stream..."
+  },
+  "statusWaitingAdBreak": {
+    "message": "Waiting for ad break to finish..."
+  },
+  "statusWaitingNextMedia": {
+    "message": "Waiting for next media..."
+  },
+  "statusReadyToScanManual": {
+    "message": "Ready to scan (click Re-scan in popup)"
+  },
+  "statusLoadingModel": {
+    "message": "Loading local ONNX model..."
+  },
+  "statusWaitingAudioStream": {
+    "message": "Waiting for audio stream..."
+  },
+  "statusLocalScanFailed": {
+    "message": "Local scan failed"
+  },
+  "noticeTitleUpcoming": {
+    "message": "Skipping $1 soon"
+  },
+  "noticeTitleSkipped": {
+    "message": "Skipped $1"
+  },
+  "noticeTitlePrompt": {
+    "message": "Skip $1?"
+  },
+  "noticeActionDontSkip": {
+    "message": "Don't Skip"
+  },
+  "noticeActionSkip": {
+    "message": "Skip"
+  },
+  "noticeActionUndo": {
+    "message": "Undo"
+  },
+  "noticeActionSkipNow": {
+    "message": "Skip Now"
+  },
+  "noticeActionReskip": {
+    "message": "Re-skip"
+  },
+  "noticeExpandAria": {
+    "message": "Expand stacked skip notices"
+  },
+  "noticeDismissAria": {
+    "message": "Dismiss notice"
+  },
+  "noticeHideBtn": {
+    "message": "Hide"
+  },
+  "noticeHideTitle": {
+    "message": "Don't show automatic skip notices"
+  },
+  "noticeCountdownUpcomingTitle": {
+    "message": "Time until automatic skip"
+  },
+  "noticeCountdownRemainingTitle": {
+    "message": "Remaining segment time"
+  },
+  "noticeCountdownToggleTitle": {
+    "message": "Click to pause/resume auto-dismiss timer"
+  },
+  "noticeCountdownStoppedAria": {
+    "message": "Timer stopped, click to resume"
+  },
+  "noticeCountdownPausedAria": {
+    "message": "Countdown paused"
+  },
+  "noticeCountdownSecondsAria": {
+    "message": "$1 seconds remaining"
+  }
+}

@@ -162,7 +162,7 @@ function installMainWorldMediaHook(): void {
 
   try {
     const version =
-      typeof __SSN_EXTENSION_VERSION__ === "string" ? __SSN_EXTENSION_VERSION__ : "1.3.1";
+      typeof __SSN_EXTENSION_VERSION__ === "string" ? __SSN_EXTENSION_VERSION__ : "1.3.3";
     const marker = Object.freeze({ active: true, version });
     if (!(EXTENSION_GLOBAL_KEY in win)) {
       Object.defineProperty(win, EXTENSION_GLOBAL_KEY, {

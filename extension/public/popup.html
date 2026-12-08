@@ -14,7 +14,7 @@
           <img class="brand-icon" src="icons/icon32.png" alt="SponsorSkipperNet" width="24" height="24" />
           <h1 class="brand-title">SponsorSkipperNet</h1>
         </div>
-        <label class="switch" title="Enable or pause SponsorSkipperNet globally">
+        <label class="switch" title="Enable or pause SponsorSkipperNet globally" data-i18n-title="headerMasterToggleTitle">
           <input type="checkbox" id="master-enabled" checked />
           <span class="switch-track">
             <span class="switch-thumb"></span>
@@ -31,6 +31,7 @@
           id="tab-btn-video"
           data-tab="tab-video"
           aria-selected="true"
+          data-i18n="tabCurrentMedia"
         >
           Current Media
         </button>
@@ -41,6 +42,7 @@
           id="tab-btn-settings"
           data-tab="tab-settings"
           aria-selected="false"
+          data-i18n="tabSettings"
         >
           Settings
         </button>
@@ -51,7 +53,7 @@
         <!-- Disabled-by-default Site Gate -->
         <section id="site-disabled-card" class="site-disabled-card hidden">
           <div class="site-disabled-header">
-            <span class="site-disabled-badge" id="site-disabled-badge">Disabled by default</span>
+            <span class="site-disabled-badge" id="site-disabled-badge" data-i18n="siteDisabledByDefaultBadge">Disabled by default</span>
             <span class="site-disabled-host" id="site-disabled-host">—</span>
           </div>
           <p class="site-disabled-desc" id="site-disabled-desc">
@@ -59,7 +61,7 @@
             Other websites are disabled until you opt in.
           </p>
           <div id="site-disabled-reason" class="site-policy-reason hidden"></div>
-          <button type="button" class="btn btn-primary site-enable-btn" id="btn-enable-site">
+          <button type="button" class="btn btn-primary site-enable-btn" id="btn-enable-site" data-i18n="siteEnableDefaultBtn">
             Enable on this site
           </button>
         </section>
@@ -68,17 +70,17 @@
         <section id="custom-site-bar" class="custom-site-bar hidden">
           <div class="custom-site-info">
             <span class="custom-site-host" id="custom-site-host">—</span>
-            <span class="untested-pill" title="Untested website — enabled manually">Untested</span>
+            <span class="untested-pill" title="Untested website — enabled manually" data-i18n="siteUntestedBadge" data-i18n-title="siteUntestedTitle">Untested</span>
           </div>
-          <button type="button" class="btn btn-surface btn-xs" id="btn-disable-site">
+          <button type="button" class="btn btn-surface btn-xs" id="btn-disable-site" data-i18n="siteDisableBtn">
             Disable
           </button>
         </section>
 
         <!-- No Media State -->
         <section id="video-empty-state" class="empty-state">
-          <p id="video-empty-title" class="empty-title">No video or audio detected</p>
-          <p id="video-empty-desc" class="empty-desc">
+          <p id="video-empty-title" class="empty-title" data-i18n="emptyNoMediaTitle">No video or audio detected</p>
+          <p id="video-empty-desc" class="empty-desc" data-i18n="emptyNoMediaDesc">
             Open any page with a video or audio player.
           </p>
         </section>
@@ -90,15 +92,15 @@
             <div class="video-meta-row">
               <span class="video-ids" id="video-ids">—</span>
               <div class="pill-group">
-                <span class="mode-pill hidden" id="mode-pill">Prefetch</span>
+                <span class="mode-pill hidden" id="mode-pill" data-i18n="modePrefetch">Prefetch</span>
                 <span class="backend-pill hidden" id="backend-pill">WebGPU</span>
               </div>
             </div>
 
             <div class="status-strip">
               <div class="status-line" id="status-line">
-                <span class="status-label" id="status-badge">Idle</span>
-                <span class="status-msg" id="status-message">Waiting for local scan</span>
+                <span class="status-label" id="status-badge" data-i18n="phaseIdle">Idle</span>
+                <span class="status-msg" id="status-message" data-i18n="statusWaitingLocalScan">Waiting for local scan</span>
               </div>
 
               <div class="progress-wrap hidden" id="progress-wrap">
@@ -114,43 +116,43 @@
           </section>
 
           <div class="action-bar">
-            <button type="button" class="btn btn-primary" id="btn-reanalyze">
+            <button type="button" class="btn btn-primary" id="btn-reanalyze" data-i18n="btnRescan">
               Re-scan
             </button>
           </div>
 
           <section class="segments-box">
             <div class="segments-header">
-              <span class="segments-title" id="segments-count">Detected Segments (0)</span>
+              <span class="segments-title" id="segments-count" data-i18n="segmentsHeaderTitle" data-i18n-args="0">Detected Segments (0)</span>
               <span class="segments-saved hidden" id="segments-saved"></span>
             </div>
 
             <div id="segments-list" class="segments-list"></div>
 
-            <div id="segments-empty" class="segments-empty hidden">
+            <div id="segments-empty" class="segments-empty hidden" data-i18n="segmentsEmpty">
               No skippable segments detected
             </div>
           </section>
         </div>
 
         <!-- Compact 3-Column Local Stats Bar -->
-        <section class="usage-stats-box" id="usage-stats-box" aria-label="Statistics">
+        <section class="usage-stats-box" id="usage-stats-box" aria-label="Statistics" data-i18n-aria-label="statsAriaLabel">
           <div class="usage-stats-header">
-            <span class="usage-stats-title">Stats</span>
+            <span class="usage-stats-title" data-i18n="statsTitle">Stats</span>
             <span class="usage-stats-counts" id="stats-subtitle">0 scanned · 0ms</span>
           </div>
           <div class="usage-stats-grid">
-            <div class="usage-metric" id="stat-scanned-cell" title="Total audio analyzed">
+            <div class="usage-metric" id="stat-scanned-cell" title="Total audio analyzed" data-i18n-title="statsScannedTooltip">
               <span class="usage-metric-val is-primary" id="stat-scanned">0s</span>
-              <span class="usage-metric-label">Scanned</span>
+              <span class="usage-metric-label" data-i18n="statsScannedLabel">Scanned</span>
             </div>
-            <div class="usage-metric" id="stat-segments-cell" title="Total segments detected">
+            <div class="usage-metric" id="stat-segments-cell" title="Total segments detected" data-i18n-title="statsSegmentsTooltip">
               <span class="usage-metric-val is-accent" id="stat-segments">0</span>
-              <span class="usage-metric-label">Segments</span>
+              <span class="usage-metric-label" data-i18n="statsSegmentsLabel">Segments</span>
             </div>
-            <div class="usage-metric" id="stat-saved-cell" title="Total playback time skipped">
+            <div class="usage-metric" id="stat-saved-cell" title="Total playback time skipped" data-i18n-title="statsSavedTooltip">
               <span class="usage-metric-val is-success" id="stat-saved">0s</span>
-              <span class="usage-metric-label">Time Saved</span>
+              <span class="usage-metric-label" data-i18n="statsSavedLabel">Time Saved</span>
             </div>
           </div>
         </section>
@@ -161,36 +163,36 @@
         <div class="settings-scroll">
           <!-- Section 1: Inference & Power -->
           <section class="settings-section">
-            <h2 class="section-heading">Inference &amp; Power</h2>
+            <h2 class="section-heading" data-i18n="settingsInferencePower">Inference &amp; Power</h2>
 
             <div class="field">
-              <label class="field-label" for="setting-inference-backend">Backend</label>
+              <label class="field-label" for="setting-inference-backend" data-i18n="settingsBackendLabel">Backend</label>
               <select id="setting-inference-backend" class="select">
-                <option value="auto">Auto (Prefer WebGPU)</option>
-                <option value="webgpu">WebGPU Only</option>
-                <option value="wasm">CPU WASM Only</option>
+                <option value="auto" data-i18n="settingsBackendAuto">Auto (Prefer WebGPU)</option>
+                <option value="webgpu" data-i18n="settingsBackendWebgpu">WebGPU Only</option>
+                <option value="wasm" data-i18n="settingsBackendWasm">CPU WASM Only</option>
               </select>
-              <div class="live-indicator" id="live-backend-status">
+              <div class="live-indicator" id="live-backend-status" data-i18n="settingsBackendChecking">
                 Checking...
               </div>
             </div>
 
             <div class="field">
-              <label class="field-label" for="setting-compute-throttle">Compute Limit</label>
+              <label class="field-label" for="setting-compute-throttle" data-i18n="settingsComputeLimitLabel">Compute Limit</label>
               <select id="setting-compute-throttle" class="select">
-                <option value="full">Full Speed (Default)</option>
-                <option value="quiet">Quiet / Balanced (~5× realtime, ≤20% duty)</option>
-                <option value="eco">Ultra-Quiet / Eco (CPU WASM, ~3× realtime)</option>
-                <option value="custom">Custom Limit</option>
+                <option value="full" data-i18n="settingsThrottleFull">Full Speed (Default)</option>
+                <option value="quiet" data-i18n="settingsThrottleQuiet">Quiet / Balanced (~5× realtime, ≤20% duty)</option>
+                <option value="eco" data-i18n="settingsThrottleEco">Ultra-Quiet / Eco (CPU WASM, ~3× realtime)</option>
+                <option value="custom" data-i18n="settingsThrottleCustom">Custom Limit</option>
               </select>
-              <div class="field-hint" id="compute-throttle-hint">
+              <div class="field-hint" id="compute-throttle-hint" data-i18n="throttleHintFull">
                 No pacing delay; scans the full video as fast as possible.
               </div>
             </div>
 
             <div class="field-grid-2 hidden" id="custom-throttle-fields">
               <div class="field">
-                <label class="field-label" for="setting-max-inference-speed">Speed Cap (×, 0=off)</label>
+                <label class="field-label" for="setting-max-inference-speed" data-i18n="settingsSpeedCapLabel">Speed Cap (×, 0=off)</label>
                 <input
                   type="number"
                   id="setting-max-inference-speed"
@@ -203,7 +205,7 @@
               </div>
 
               <div class="field">
-                <label class="field-label" for="setting-max-duty-cycle">Max Duty (%)</label>
+                <label class="field-label" for="setting-max-duty-cycle" data-i18n="settingsMaxDutyLabel">Max Duty (%)</label>
                 <input
                   type="number"
                   id="setting-max-duty-cycle"
@@ -217,40 +219,42 @@
             </div>
 
             <div class="field">
-              <label class="field-label" for="setting-scan-lookahead">Scan Lookahead</label>
+              <label class="field-label" for="setting-scan-lookahead" data-i18n="settingsScanLookaheadLabel">Scan Lookahead</label>
               <select id="setting-scan-lookahead" class="select">
-                <option value="0">Full Video (Default · Best accuracy)</option>
-                <option value="5">5 min ahead of playback</option>
-                <option value="8">8 min ahead of playback</option>
-                <option value="10">10 min ahead of playback</option>
-                <option value="15">15 min ahead of playback</option>
+                <option value="0" data-i18n="settingsLookaheadFull">Full Video (Default · Best accuracy)</option>
+                <option value="5" data-i18n="settingsLookaheadMin" data-i18n-args="5">5 min ahead of playback</option>
+                <option value="8" data-i18n="settingsLookaheadMin" data-i18n-args="8">8 min ahead of playback</option>
+                <option value="10" data-i18n="settingsLookaheadMin" data-i18n-args="10">10 min ahead of playback</option>
+                <option value="15" data-i18n="settingsLookaheadMin" data-i18n-args="15">15 min ahead of playback</option>
               </select>
             </div>
 
             <label
               class="checkbox-row"
               title="Pause background scanning while the video is paused once at least 3 minutes ahead are buffered."
+              data-i18n-title="settingsPauseWhenVideoPausedTitle"
             >
               <input type="checkbox" id="setting-pause-when-video-paused" />
-              <span>Pause scan while video is paused</span>
+              <span data-i18n="settingsPauseWhenVideoPaused">Pause scan while video is paused</span>
             </label>
 
             <label
               class="checkbox-row"
               title="Request a low-power WebGPU adapter (e.g. integrated GPU on dual-GPU laptops or desktops)."
+              data-i18n-title="settingsWebgpuLowPowerTitle"
             >
               <input type="checkbox" id="setting-webgpu-low-power" />
-              <span>Prefer low-power GPU (WebGPU)</span>
+              <span data-i18n="settingsWebgpuLowPower">Prefer low-power GPU (WebGPU)</span>
             </label>
           </section>
 
           <!-- Section 2: Thresholds -->
           <section class="settings-section">
-            <h2 class="section-heading">Thresholds</h2>
+            <h2 class="section-heading" data-i18n="settingsThresholds">Thresholds</h2>
 
             <div class="field slider-field">
               <div class="slider-header">
-                <label class="field-label" for="setting-sponsor-threshold">Sponsor</label>
+                <label class="field-label" for="setting-sponsor-threshold" data-i18n="settingsSponsorThreshold">Sponsor</label>
                 <span class="mono-value" id="sponsor-threshold-val">0.85</span>
               </div>
               <input
@@ -263,13 +267,13 @@
                 value="0.85"
               />
               <div class="chip-row" id="threshold-presets">
-                <button type="button" class="preset-chip" data-threshold="0.80">
+                <button type="button" class="preset-chip" data-threshold="0.80" data-i18n="settingsPresetHighRecall">
                   High Recall (0.80)
                 </button>
-                <button type="button" class="preset-chip" data-threshold="0.85">
+                <button type="button" class="preset-chip" data-threshold="0.85" data-i18n="settingsPresetRecommended">
                   Recommended (0.85)
                 </button>
-                <button type="button" class="preset-chip" data-threshold="0.90">
+                <button type="button" class="preset-chip" data-threshold="0.90" data-i18n="settingsPresetStrict">
                   Strict (0.90)
                 </button>
               </div>
@@ -277,7 +281,7 @@
 
             <div class="field slider-field">
               <div class="slider-header">
-                <label class="field-label" for="setting-other-threshold">Other Categories</label>
+                <label class="field-label" for="setting-other-threshold" data-i18n="settingsOtherThreshold">Other Categories</label>
                 <span class="mono-value" id="other-threshold-val">0.65</span>
               </div>
               <input
@@ -294,23 +298,24 @@
 
           <!-- Section 3: Skip Rules -->
           <section class="settings-section">
-            <h2 class="section-heading">Skip Rules</h2>
+            <h2 class="section-heading" data-i18n="settingsSkipRules">Skip Rules</h2>
             <div id="category-rules-list" class="category-rules-list"></div>
           </section>
 
           <!-- Section 4: Detection Head -->
           <section class="settings-section">
-            <h2 class="section-heading">Detection Head</h2>
+            <h2 class="section-heading" data-i18n="settingsDetectionHead">Detection Head</h2>
             <div class="head-card">
-              <div class="head-status-line" id="custom-head-status">Built-in SponsorSkipperNet v1</div>
+              <div class="head-status-line" id="custom-head-status" data-i18n="headBuiltinDefault">Built-in SponsorSkipperNet v1.2</div>
               <div class="head-actions">
-                <button type="button" class="btn btn-surface btn-sm flex-1" id="btn-import-head">
+                <button type="button" class="btn btn-surface btn-sm flex-1" id="btn-import-head" data-i18n="btnImportModel">
                   Import Model (.onnx)
                 </button>
                 <button
                   type="button"
                   class="btn btn-surface btn-sm hidden"
                   id="btn-reset-head"
+                  data-i18n="btnReset"
                 >
                   Reset
                 </button>
@@ -326,8 +331,8 @@
 
           <!-- Section 5: Site Access -->
           <section class="settings-section">
-            <h2 class="section-heading">Site Access</h2>
-            <div class="field-hint">
+            <h2 class="section-heading" data-i18n="settingsSiteAccess">Site Access</h2>
+            <div class="field-hint" data-i18n="settingsSiteAccessHint">
               Enabled by default on youtube.com. Other sites are disabled until you opt in and stay saved here.
             </div>
             <div id="enabled-sites-list" class="enabled-sites-list"></div>
@@ -335,38 +340,40 @@
 
           <!-- Section 6: Skip Notices -->
           <section class="settings-section">
-            <h2 class="section-heading">Skip Notices</h2>
+            <h2 class="section-heading" data-i18n="settingsSkipNotices">Skip Notices</h2>
 
             <label
               class="checkbox-row"
               title="Show a bottom-right card when an automatic skip triggers so you can Undo with one click or Enter."
+              data-i18n-title="settingsShowSkipNoticeTitle"
             >
               <input type="checkbox" id="setting-show-skip-notice" checked />
-              <span>Show notice on auto-skip</span>
+              <span data-i18n="settingsShowSkipNotice">Show notice on auto-skip</span>
             </label>
 
             <label
               class="checkbox-row"
               title="Show a countdown notice shortly before an automatic skip so you can cancel it in advance."
+              data-i18n-title="settingsAdvanceSkipNoticeTitle"
             >
               <input type="checkbox" id="setting-advance-skip-notice" checked />
-              <span>Preview notice before auto-skip</span>
+              <span data-i18n="settingsAdvanceSkipNotice">Preview notice before auto-skip</span>
             </label>
 
             <div class="field">
-              <label class="field-label" for="setting-notice-visibility">Notice Style</label>
+              <label class="field-label" for="setting-notice-visibility" data-i18n="settingsNoticeStyleLabel">Notice Style</label>
               <select id="setting-notice-visibility" class="select">
-                <option value="faded-auto">Faded &amp; compact for auto-skip (Default)</option>
-                <option value="faded-all">Faded &amp; compact for all notices</option>
-                <option value="mini-auto">Compact for auto-skip</option>
-                <option value="mini-all">Compact for all notices</option>
-                <option value="full">Full size (expanded details)</option>
+                <option value="faded-auto" data-i18n="settingsNoticeStyleFadedAuto">Faded &amp; compact for auto-skip (Default)</option>
+                <option value="faded-all" data-i18n="settingsNoticeStyleFadedAll">Faded &amp; compact for all notices</option>
+                <option value="mini-auto" data-i18n="settingsNoticeStyleMiniAuto">Compact for auto-skip</option>
+                <option value="mini-all" data-i18n="settingsNoticeStyleMiniAll">Compact for all notices</option>
+                <option value="full" data-i18n="settingsNoticeStyleFull">Full size (expanded details)</option>
               </select>
             </div>
 
             <div class="field-grid-2">
               <div class="field">
-                <label class="field-label" for="setting-notice-before-duration">Preview Lead (sec)</label>
+                <label class="field-label" for="setting-notice-before-duration" data-i18n="settingsPreviewLeadLabel">Preview Lead (sec)</label>
                 <input
                   type="number"
                   id="setting-notice-before-duration"
@@ -379,7 +386,7 @@
               </div>
 
               <div class="field">
-                <label class="field-label" for="setting-notice-duration">Undo Notice (sec)</label>
+                <label class="field-label" for="setting-notice-duration" data-i18n="settingsUndoNoticeLabel">Undo Notice (sec)</label>
                 <input
                   type="number"
                   id="setting-notice-duration"
@@ -395,38 +402,48 @@
 
           <!-- Section 7: General -->
           <section class="settings-section">
-            <h2 class="section-heading">General</h2>
+            <h2 class="section-heading" data-i18n="settingsGeneral">General</h2>
+
+            <div class="field">
+              <label class="field-label" for="setting-ui-language" data-i18n="settingsUiLanguageLabel">Language</label>
+              <select id="setting-ui-language" class="select">
+                <option value="auto" data-i18n="settingsUiLanguageAuto">Auto (Browser)</option>
+                <option value="zh_CN" data-i18n="settingsUiLanguageZhCn">简体中文</option>
+                <option value="en" data-i18n="settingsUiLanguageEn">English</option>
+              </select>
+            </div>
 
             <label class="checkbox-row">
               <input type="checkbox" id="setting-enabled" checked />
-              <span>Enable extension</span>
+              <span data-i18n="settingsEnableExtension">Enable extension</span>
             </label>
 
             <label
               class="checkbox-row"
               title="Pause scanning and sponsor skipping on battery power. Resume automatically when plugged in."
+              data-i18n-title="settingsPauseOnBatteryTitle"
             >
               <input type="checkbox" id="setting-pause-on-battery" />
-              <span>Pause on battery power</span>
+              <span data-i18n="settingsPauseOnBattery">Pause on battery power</span>
             </label>
 
             <label class="checkbox-row">
               <input type="checkbox" id="setting-auto-analyze" checked />
-              <span>Auto-scan on page open</span>
+              <span data-i18n="settingsAutoAnalyze">Auto-scan on page open</span>
             </label>
 
             <label class="checkbox-row">
               <input type="checkbox" id="setting-speculative-prefetch" checked />
-              <span>Prefetch audio ahead of playback</span>
+              <span data-i18n="settingsSpeculativePrefetch">Prefetch audio ahead of playback</span>
             </label>
 
             <label class="checkbox-row">
               <input type="checkbox" id="setting-skip-on-seek" />
-              <span>Auto-skip on manual seek</span>
+              <span data-i18n="settingsSkipOnSeek">Auto-skip on manual seek</span>
             </label>
 
             <div class="field">
-              <label class="field-label" for="setting-cache-ttl">Cache TTL (hours)</label>
+              <label class="field-label" for="setting-cache-ttl" data-i18n="settingsCacheTtlLabel">Cache TTL (hours)</label>
               <input
                 type="number"
                 id="setting-cache-ttl"
@@ -443,13 +460,13 @@
         <footer class="settings-footer">
           <div id="settings-toast" class="toast hidden"></div>
           <div class="footer-actions">
-            <button type="button" class="btn btn-primary flex-1" id="btn-save-settings">
+            <button type="button" class="btn btn-primary flex-1" id="btn-save-settings" data-i18n="btnSaveSettings">
               Save Settings
             </button>
-            <button type="button" class="btn btn-surface" id="btn-clear-cache">
+            <button type="button" class="btn btn-surface" id="btn-clear-cache" data-i18n="btnClearCache">
               Clear Cache
             </button>
-            <button type="button" class="btn btn-surface" id="btn-reset-stats">
+            <button type="button" class="btn btn-surface" id="btn-reset-stats" data-i18n="btnResetStats">
               Reset Stats
             </button>
           </div>
@@ -465,8 +482,8 @@
         aria-labelledby="site-confirm-title"
       >
         <div class="modal-card" id="site-confirm-card">
-          <span class="modal-badge" id="site-confirm-badge">Untested Website</span>
-          <h2 class="modal-title" id="site-confirm-title">Enable on this website?</h2>
+          <span class="modal-badge" id="site-confirm-badge" data-i18n="modalUntestedBadge">Untested Website</span>
+          <h2 class="modal-title" id="site-confirm-title" data-i18n="modalUntestedTitle">Enable on this website?</h2>
           <div id="site-confirm-warn-box" class="modal-warn-callout hidden">
             <p class="modal-warn-lead" id="site-confirm-warn-lead"></p>
             <p class="modal-warn-reason hidden" id="site-confirm-warn-reason"></p>
@@ -477,10 +494,10 @@
             misfire, or interfere with playback. Use at your own risk.
           </p>
           <div class="modal-actions">
-            <button type="button" class="btn btn-surface flex-1" id="btn-confirm-cancel">
+            <button type="button" class="btn btn-surface flex-1" id="btn-confirm-cancel" data-i18n="modalCancelBtn">
               Cancel
             </button>
-            <button type="button" class="btn btn-warn flex-1" id="btn-confirm-enable">
+            <button type="button" class="btn btn-warn flex-1" id="btn-confirm-enable" data-i18n="modalEnableAnywayBtn">
               Enable Anyway
             </button>
           </div>

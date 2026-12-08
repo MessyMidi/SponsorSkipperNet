@@ -9,6 +9,7 @@ import {
   stackOffsets,
 } from "../core/notice-model";
 import { CATEGORY_MAP } from "../shared/categories";
+import { formatSegmentReason, getCategoryShortName, t } from "../shared/i18n";
 import type { NoticeVisibilityMode, SponsorSegment } from "../shared/types";
 
 export interface SkipNoticeOptions {
@@ -183,9 +184,7 @@ function prefersReducedMotion(): boolean {
 }
 
 function formatCategorySummary(segments: SponsorSegment[]): string {
-  const names = Array.from(
-    new Set(segments.map((s) => CATEGORY_MAP[s.category]?.shortName ?? s.category))
-  );
+  const names = Array.from(new Set(segments.map((s) => getCategoryShortName(s.category))));
   return names.join(" + ");
 }
 
@@ -193,12 +192,12 @@ function formatNoticeTitle(kind: NoticeKind, segments: SponsorSegment[]): string
   const label = formatCategorySummary(segments);
   switch (kind) {
     case "upcoming":
-      return `Skipping ${label} soon`;
+      return t("noticeTitleUpcoming", [label]);
     case "skipped":
-      return `Skipped ${label}`;
+      return t("noticeTitleSkipped", [label]);
     case "pending":
     case "undone":
-      return `Skip ${label}?`;
+      return t("noticeTitlePrompt", [label]);
   }
 }
 
@@ -211,13 +210,13 @@ function formatActionLabel(
   const suffix = !compact && showKeybindHint ? " (Enter)" : "";
   switch (kind) {
     case "upcoming":
-      return `Don't Skip${suffix}`;
+      return `${t("noticeActionDontSkip")}${suffix}`;
     case "pending":
-      return `Skip${suffix}`;
+      return `${t("noticeActionSkip")}${suffix}`;
     case "skipped":
-      return `Undo${suffix}`;
+      return `${t("noticeActionUndo")}${suffix}`;
     case "undone":
-      return `${isBeforeStart ? "Skip Now" : "Re-skip"}${suffix}`;
+      return `${isBeforeStart ? t("noticeActionSkipNow") : t("noticeActionReskip")}${suffix}`;
   }
 }
 
@@ -717,7 +716,7 @@ export class SkipNoticeStack {
     countBtn.type = "button";
     countBtn.className = "ssn-notice-btn ssn-stack-count";
     countBtn.hidden = true;
-    countBtn.setAttribute("aria-label", "Expand stacked skip notices");
+    countBtn.setAttribute("aria-label", t("noticeExpandAria"));
 
     const countdownBtn = document.createElement("button");
     countdownBtn.type = "button";
@@ -732,7 +731,7 @@ export class SkipNoticeStack {
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "ssn-notice-btn ssn-notice-close";
-    closeBtn.setAttribute("aria-label", "Dismiss notice");
+    closeBtn.setAttribute("aria-label", t("noticeDismissAria"));
     closeBtn.appendChild(createCloseSvg());
 
     headerEl.append(iconSvg, titleEl, actionWrap, countBtn, countdownBtn, closeBtn);
@@ -752,8 +751,8 @@ export class SkipNoticeStack {
     const detailHideBtn = document.createElement("button");
     detailHideBtn.type = "button";
     detailHideBtn.className = "ssn-notice-btn ssn-detail-hide";
-    detailHideBtn.textContent = "Hide";
-    detailHideBtn.title = "Don't show automatic skip notices";
+    detailHideBtn.textContent = t("noticeHideBtn");
+    detailHideBtn.title = t("noticeHideTitle");
 
     detailRow.append(detailMetaEl, detailHideBtn);
 
@@ -898,13 +897,18 @@ export class SkipNoticeStack {
       (options.segments.reduce((sum, s) => sum + s.confidence, 0) / options.segments.length) * 100
     );
     const reasonText = options.segments
-      .map((s) => s.reason.trim())
+      .map((s) => (s.reason.trim() ? formatSegmentReason(s.reason, s.confidence) : ""))
       .filter(Boolean)
       .join("; ");
 
     const parts = [rangeStr, `${avgConf}%`];
     if (reasonText) parts.push(reasonText);
     entry.detailMetaEl.textContent = parts.join(" · ");
+
+    entry.countBtn.setAttribute("aria-label", t("noticeExpandAria"));
+    entry.closeBtn.setAttribute("aria-label", t("noticeDismissAria"));
+    entry.detailHideBtn.textContent = t("noticeHideBtn");
+    entry.detailHideBtn.title = t("noticeHideTitle");
 
     const showHideBtn =
       Boolean(options.onHideForever) &&
@@ -920,7 +924,7 @@ export class SkipNoticeStack {
         dot.className = "ssn-detail-seg-dot";
         dot.style.backgroundColor = CATEGORY_MAP[seg.category]?.color ?? "#00d400";
         const text = document.createElement("span");
-        const catName = CATEGORY_MAP[seg.category]?.shortName ?? seg.category;
+        const catName = getCategoryShortName(seg.category);
         text.textContent = `${catName} ${formatTimeMMSS(seg.start)}-${formatTimeMMSS(seg.end)}`;
         row.append(dot, text);
         entry.detailListEl.appendChild(row);
@@ -935,10 +939,11 @@ export class SkipNoticeStack {
     entry.countdownBtn.disabled = mediaTimed;
     entry.countdownBtn.title = mediaTimed
       ? options.kind === "upcoming"
-        ? "Time until automatic skip"
-        : "Remaining segment time"
-      : "Click to pause/resume auto-dismiss timer";
+        ? t("noticeCountdownUpcomingTitle")
+        : t("noticeCountdownRemainingTitle")
+      : t("noticeCountdownToggleTitle");
 
+    entry.lastCountdownKey = "";
     this.syncEntryClockPause(entry);
     this.renderEntryCountdown(entry);
   }
@@ -1054,10 +1059,10 @@ export class SkipNoticeStack {
 
     const ariaLabel =
       mode === "stopped"
-        ? "Timer stopped, click to resume"
+        ? t("noticeCountdownStoppedAria")
         : mode === "paused"
-          ? "Countdown paused"
-          : `${seconds} seconds remaining`;
+          ? t("noticeCountdownPausedAria")
+          : t("noticeCountdownSecondsAria", [seconds]);
     entry.countdownBtn.setAttribute("aria-label", ariaLabel);
   }
 

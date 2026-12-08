@@ -5,6 +5,18 @@ import {
 } from "../core/format";
 import { getTotalScannedSeconds, mergeTimeRanges } from "../core/scan-window";
 import { CATEGORY_LIST, CATEGORY_MAP, DEFAULT_SETTINGS } from "../shared/categories";
+import {
+  applyDocumentI18n,
+  formatBuiltinHeadName,
+  formatSegmentReason,
+  getCategoryDescription,
+  getCategoryName,
+  getCategoryShortName,
+  renderLocalizedWithStrong,
+  sanitizeUiLanguage,
+  setUiLanguage,
+  t,
+} from "../shared/i18n";
 import { BATTERY_PAUSE_MESSAGE } from "../shared/messages";
 import type {
   GetModelInfoResponse,
@@ -51,28 +63,51 @@ import type {
   SponsorSegment,
 } from "../shared/types";
 
-const ACTION_OPTIONS: ReadonlyArray<{ value: SkipAction; label: string }> = [
-  { value: "auto", label: "Auto Skip" },
-  { value: "manual", label: "Manual Prompt" },
-  { value: "overlay", label: "Overlay Only" },
-  { value: "disabled", label: "Disabled" },
-];
+const ACTION_VALUES: readonly SkipAction[] = ["auto", "manual", "overlay", "disabled"];
 
-const ACTION_SHORT_LABELS: Record<SkipAction, string> = {
-  auto: "Auto Skip",
-  manual: "Manual",
-  overlay: "Overlay",
-  disabled: "Off",
-};
+function getActionOptionLabel(action: SkipAction): string {
+  switch (action) {
+    case "auto":
+      return t("actionAuto");
+    case "manual":
+      return t("actionManual");
+    case "overlay":
+      return t("actionOverlay");
+    case "disabled":
+      return t("actionDisabled");
+  }
+}
 
-const MODE_LABELS: Record<AudioAcquisitionMode, string> = {
-  prefetch: "Prefetch",
-  mse: "MSE Tap",
-  direct: "Direct Stream",
-  live: "Live Tap",
-  cache: "Cache",
-  idle: "",
-};
+function getActionShortLabel(action: SkipAction): string {
+  switch (action) {
+    case "auto":
+      return t("actionShortAuto");
+    case "manual":
+      return t("actionShortManual");
+    case "overlay":
+      return t("actionShortOverlay");
+    case "disabled":
+      return t("actionShortDisabled");
+  }
+}
+
+function getModeLabel(mode: AudioAcquisitionMode): string {
+  switch (mode) {
+    case "prefetch":
+      return t("modePrefetch");
+    case "mse":
+      return t("modeMse");
+    case "direct":
+      return t("modeDirect");
+    case "live":
+      return t("modeLive");
+    case "cache":
+      return t("modeCache");
+    case "idle":
+    default:
+      return "";
+  }
+}
 
 const LOADING_PHASES = new Set<AnalysisPhase>([
   "detecting_media",
@@ -180,28 +215,28 @@ function getPhaseDisplay(phase: AnalysisPhase): {
 } {
   switch (phase) {
     case "detecting_media":
-      return { label: "Detecting Media", tone: "is-loading" };
+      return { label: t("phaseDetectingMedia"), tone: "is-loading" };
     case "loading_model":
-      return { label: "Loading Model", tone: "is-loading" };
+      return { label: t("phaseLoadingModel"), tone: "is-loading" };
     case "fetching_audio":
-      return { label: "Prefetching Audio", tone: "is-loading" };
+      return { label: t("phaseFetchingAudio"), tone: "is-loading" };
     case "scanning_local":
-      return { label: "Scanning Locally", tone: "is-loading" };
+      return { label: t("phaseScanningLocal"), tone: "is-loading" };
     case "buffered":
-      return { label: "Buffered Ahead", tone: "is-ready" };
+      return { label: t("phaseBuffered"), tone: "is-ready" };
     case "listening_live":
-      return { label: "Live Capture", tone: "is-loading" };
+      return { label: t("phaseListeningLive"), tone: "is-loading" };
     case "ready":
-      return { label: "Scan Complete", tone: "is-ready" };
+      return { label: t("phaseReady"), tone: "is-ready" };
     case "disabled":
-      return { label: "Paused", tone: "" };
+      return { label: t("phaseDisabled"), tone: "" };
     case "paused_on_battery":
-      return { label: BATTERY_PAUSE_MESSAGE, tone: "" };
+      return { label: t("phasePausedOnBattery"), tone: "" };
     case "error":
-      return { label: "Error", tone: "is-error" };
+      return { label: t("phaseError"), tone: "is-error" };
     case "idle":
     default:
-      return { label: "Idle", tone: "" };
+      return { label: t("phaseIdle"), tone: "" };
   }
 }
 
@@ -291,6 +326,7 @@ async function initPopup(): Promise<void> {
   const inputNoticeBeforeDuration = byId<HTMLInputElement>("setting-notice-before-duration");
   const inputNoticeDuration = byId<HTMLInputElement>("setting-notice-duration");
 
+  const selectUiLanguage = byId<HTMLSelectElement>("setting-ui-language");
   const inputEnabled = byId<HTMLInputElement>("setting-enabled");
   const inputPauseOnBattery = byId<HTMLInputElement>("setting-pause-on-battery");
   const inputAutoAnalyze = byId<HTMLInputElement>("setting-auto-analyze");
@@ -309,6 +345,8 @@ async function initPopup(): Promise<void> {
   let pendingEnableHostname: string | null = null;
   let currentSettings: ExtensionSettings = DEFAULT_SETTINGS;
   let lastStatus: AnalysisStatus | null = null;
+  let lastModelInfo: GetModelInfoResponse | null = null;
+  let lastUsageStats: LocalUsageStats | null = null;
   let lastMediaKey = "";
   let lastSegmentsRenderKey = "";
   let toastTimer: number | null = null;
@@ -350,13 +388,17 @@ async function initPopup(): Promise<void> {
   }
 
   function buildCategoryRulesUI(): void {
+    const prevValues = new Map<SegmentCategory, SkipAction>();
+    for (const [catId, selectEl] of categorySelectMap.entries()) {
+      prevValues.set(catId, selectEl.value as SkipAction);
+    }
     categoryRulesList.replaceChildren();
     categorySelectMap.clear();
 
     for (const cat of CATEGORY_LIST) {
       const row = document.createElement("div");
       row.className = "category-rule-row";
-      row.title = cat.description;
+      row.title = getCategoryDescription(cat.id);
 
       const info = document.createElement("div");
       info.className = "category-rule-info";
@@ -367,7 +409,7 @@ async function initPopup(): Promise<void> {
 
       const name = document.createElement("span");
       name.className = "category-rule-name";
-      name.textContent = cat.name;
+      name.textContent = getCategoryName(cat.id);
 
       info.append(dot, name);
 
@@ -375,12 +417,16 @@ async function initPopup(): Promise<void> {
       select.className = "select category-rule-select";
       select.dataset.category = cat.id;
 
-      for (const opt of ACTION_OPTIONS) {
+      for (const actionVal of ACTION_VALUES) {
         const optionEl = document.createElement("option");
-        optionEl.value = opt.value;
-        optionEl.textContent = opt.label;
+        optionEl.value = actionVal;
+        optionEl.textContent = getActionOptionLabel(actionVal);
         select.appendChild(optionEl);
       }
+
+      const preserved =
+        prevValues.get(cat.id) ?? currentSettings.categories[cat.id] ?? DEFAULT_SETTINGS.categories[cat.id];
+      select.value = preserved;
 
       categorySelectMap.set(cat.id, select);
       row.append(info, select);
@@ -393,21 +439,17 @@ async function initPopup(): Promise<void> {
     customThrottleFields.classList.toggle("hidden", mode !== "custom");
     switch (mode) {
       case "quiet":
-        computeThrottleHint.textContent =
-          "Paces between 30s chunks (~5× realtime, ≤20% duty) to keep GPU/PSU fans quiet with zero accuracy loss.";
+        computeThrottleHint.textContent = t("throttleHintQuiet");
         break;
       case "eco":
-        computeThrottleHint.textContent =
-          "Uses single-thread CPU WASM (~3× realtime, ≤25% duty) so your discrete GPU stays completely asleep.";
+        computeThrottleHint.textContent = t("throttleHintEco");
         break;
       case "custom":
-        computeThrottleHint.textContent =
-          "Set your own speed cap (0 = unlimited) and active compute duty cycle between 30s chunks.";
+        computeThrottleHint.textContent = t("throttleHintCustom");
         break;
       case "full":
       default:
-        computeThrottleHint.textContent =
-          "No pacing delay; scans the full video as fast as possible.";
+        computeThrottleHint.textContent = t("throttleHintFull");
         break;
     }
   }
@@ -415,6 +457,7 @@ async function initPopup(): Promise<void> {
   function populateSettingsForm(settings: ExtensionSettings): void {
     masterEnabled.checked = settings.enabled;
     inputEnabled.checked = settings.enabled;
+    selectUiLanguage.value = sanitizeUiLanguage(settings.uiLanguage ?? DEFAULT_SETTINGS.uiLanguage);
     selectBackend.value = settings.inferenceBackend;
     selectComputeThrottle.value = settings.computeThrottleMode ?? DEFAULT_SETTINGS.computeThrottleMode;
     inputMaxInferenceSpeed.value = String(
@@ -483,9 +526,9 @@ async function initPopup(): Promise<void> {
     siteConfirmBadge.classList.toggle("is-site-warn", isSiteWarn);
 
     if (isSiteWarn) {
-      siteConfirmBadge.textContent = "⚠ Not Recommended by Site";
-      siteConfirmTitle.textContent = "This site does not recommend SponsorSkipperNet";
-      siteConfirmWarnLead.textContent = `${hostname} recommends not using SponsorSkipperNet on this page.`;
+      siteConfirmBadge.textContent = t("modalSiteWarnBadge");
+      siteConfirmTitle.textContent = t("modalSiteWarnTitle");
+      siteConfirmWarnLead.textContent = t("modalSiteWarnLead", [hostname]);
       if (policy.reason) {
         siteConfirmWarnReason.textContent = policy.reason;
         siteConfirmWarnReason.classList.remove("hidden");
@@ -494,27 +537,15 @@ async function initPopup(): Promise<void> {
         siteConfirmWarnReason.classList.add("hidden");
       }
       siteConfirmWarnBox.classList.remove("hidden");
-      siteConfirmBody.replaceChildren(
-        document.createTextNode(
-          "Enabling SponsorSkipperNet here may interfere with playback or site features. Continue only if you still want to enable it."
-        )
-      );
+      siteConfirmBody.replaceChildren(document.createTextNode(t("modalSiteWarnBody")));
     } else {
-      siteConfirmBadge.textContent = "Untested Website";
-      siteConfirmTitle.textContent = "Enable on this website?";
+      siteConfirmBadge.textContent = t("modalUntestedBadge");
+      siteConfirmTitle.textContent = t("modalUntestedTitle");
       siteConfirmWarnBox.classList.add("hidden");
       siteConfirmWarnReason.textContent = "";
       siteConfirmWarnReason.classList.add("hidden");
 
-      const hostStrong = document.createElement("strong");
-      hostStrong.textContent = hostname;
-      siteConfirmBody.replaceChildren(
-        document.createTextNode("SponsorSkipperNet has not been tested on "),
-        hostStrong,
-        document.createTextNode(
-          ". While it may work on standard HTML5 players, it could fail to detect segments, misfire, or interfere with playback. Use at your own risk."
-        )
-      );
+      renderLocalizedWithStrong(siteConfirmBody, "modalUntestedBody", hostname);
     }
 
     siteConfirmModal.classList.remove("hidden");
@@ -530,7 +561,7 @@ async function initPopup(): Promise<void> {
     if (!activeHostname) {
       siteDisabledCard.classList.add("hidden");
       customSiteBar.classList.add("hidden");
-      videoEmptyDesc.textContent = "Open youtube.com (or an enabled site) with a video or audio player.";
+      videoEmptyDesc.textContent = t("emptyOpenYoutubeDesc");
       return;
     }
 
@@ -542,13 +573,8 @@ async function initPopup(): Promise<void> {
       siteDisabledBadge.classList.toggle("is-blocked", isBlockedBySite);
 
       if (isBlockedBySite) {
-        siteDisabledBadge.textContent = "Disabled by site";
-        const hostStrong = document.createElement("strong");
-        hostStrong.textContent = activeHostname;
-        siteDisabledDesc.replaceChildren(
-          hostStrong,
-          document.createTextNode(" has disabled SponsorSkipperNet on this page.")
-        );
+        siteDisabledBadge.textContent = t("siteDisabledBySiteBadge");
+        renderLocalizedWithStrong(siteDisabledDesc, "siteDisabledBySiteDesc", activeHostname);
         if (activeSitePolicy.reason) {
           siteDisabledReason.textContent = activeSitePolicy.reason;
           siteDisabledReason.classList.remove("hidden");
@@ -556,20 +582,14 @@ async function initPopup(): Promise<void> {
           siteDisabledReason.textContent = "";
           siteDisabledReason.classList.add("hidden");
         }
-        btnEnableSite.textContent = "Disabled by site";
+        btnEnableSite.textContent = t("siteDisabledBySiteBtn");
         btnEnableSite.disabled = true;
       } else {
-        siteDisabledBadge.textContent = "Disabled by default";
-        const ytStrong = document.createElement("strong");
-        ytStrong.textContent = "youtube.com";
-        siteDisabledDesc.replaceChildren(
-          document.createTextNode("SponsorSkipperNet is enabled by default only on "),
-          ytStrong,
-          document.createTextNode(". Other websites are disabled until you opt in.")
-        );
+        siteDisabledBadge.textContent = t("siteDisabledByDefaultBadge");
+        renderLocalizedWithStrong(siteDisabledDesc, "siteDisabledDefaultDesc", "youtube.com");
         siteDisabledReason.textContent = "";
         siteDisabledReason.classList.add("hidden");
-        btnEnableSite.textContent = `Enable on ${activeHostname}`;
+        btnEnableSite.textContent = t("siteEnableHostBtn", [activeHostname]);
         btnEnableSite.disabled = false;
       }
 
@@ -585,11 +605,10 @@ async function initPopup(): Promise<void> {
       customSiteHost.textContent = activeHostname;
       customSiteHost.title = activeHostname;
       customSiteBar.classList.remove("hidden");
-      videoEmptyDesc.textContent =
-        "Waiting for a video or audio player. If media was already loaded, try reloading the page.";
+      videoEmptyDesc.textContent = t("emptyWaitingMediaDesc");
     } else {
       customSiteBar.classList.add("hidden");
-      videoEmptyDesc.textContent = "Open any page with a video or audio player.";
+      videoEmptyDesc.textContent = t("emptyNoMediaDesc");
     }
   }
 
@@ -612,7 +631,7 @@ async function initPopup(): Promise<void> {
       renderVideoStatus(lastStatus);
     }
     if (showSettingsToast) {
-      showToast(`Disabled on ${hostname}`, "ok");
+      showToast(t("toastSiteDisabled", [hostname]), "ok");
     }
   }
 
@@ -662,7 +681,7 @@ async function initPopup(): Promise<void> {
 
     const defaultPill = document.createElement("span");
     defaultPill.className = "default-site-pill";
-    defaultPill.textContent = "Default";
+    defaultPill.textContent = t("siteDefaultBadge");
 
     defaultInfo.append(defaultHost, defaultPill);
     defaultRow.append(defaultInfo);
@@ -682,14 +701,14 @@ async function initPopup(): Promise<void> {
 
       const badge = document.createElement("span");
       badge.className = "untested-pill";
-      badge.textContent = "Untested";
+      badge.textContent = t("siteUntestedBadge");
 
       info.append(hostEl, badge);
 
       const removeBtn = document.createElement("button");
       removeBtn.type = "button";
       removeBtn.className = "btn btn-surface btn-xs";
-      removeBtn.textContent = "Remove";
+      removeBtn.textContent = t("siteRemoveBtn");
       removeBtn.addEventListener("click", () => {
         removeBtn.disabled = true;
         void disableSite(host, true);
@@ -753,6 +772,7 @@ async function initPopup(): Promise<void> {
 
     return {
       enabled: inputEnabled.checked,
+      uiLanguage: sanitizeUiLanguage(selectUiLanguage.value),
       inferenceBackend: selectBackend.value as InferenceBackendPreference,
       computeThrottleMode: selectComputeThrottle.value as ComputeThrottleMode,
       maxInferenceSpeed,
@@ -779,12 +799,13 @@ async function initPopup(): Promise<void> {
   function renderHeadInfo(info: CustomHeadInfo): void {
     const sizeStr = formatSizeMb(info.sizeBytes);
     if (info.isCustom) {
-      customHeadStatus.textContent = sizeStr ? `Custom: ${info.name} (${sizeStr})` : `Custom: ${info.name}`;
+      const label = t("headCustomPrefix", [info.name]);
+      customHeadStatus.textContent = sizeStr ? `${label} (${sizeStr})` : label;
       customHeadStatus.className = "head-status-line is-custom";
       btnResetHead.classList.remove("hidden");
       btnResetHead.disabled = false;
     } else {
-      const baseName = info.name?.trim() || "Built-in SponsorSkipperNet v1.2";
+      const baseName = formatBuiltinHeadName(info.name);
       customHeadStatus.textContent = sizeStr ? `${baseName} (${sizeStr})` : baseName;
       customHeadStatus.className = "head-status-line";
       btnResetHead.classList.add("hidden");
@@ -793,8 +814,11 @@ async function initPopup(): Promise<void> {
   }
 
   function renderModelInfo(info: GetModelInfoResponse | null): void {
+    lastModelInfo = info;
     if (!info || !info.ok) {
-      liveBackendStatus.textContent = info?.error ? `Error: ${info.error}` : "Idle";
+      liveBackendStatus.textContent = info?.error
+        ? t("backendErrorPrefix", [info.error])
+        : t("backendIdle");
       liveBackendStatus.className = info?.error ? "live-indicator is-error" : "live-indicator";
       if (info?.headInfo) renderHeadInfo(info.headInfo);
       return;
@@ -802,10 +826,10 @@ async function initPopup(): Promise<void> {
 
     const readyText =
       info.encoderLoaded && info.headLoaded
-        ? "Ready"
+        ? t("backendReady")
         : info.encoderLoaded || info.headLoaded
-          ? "Partial"
-          : "Idle";
+          ? t("backendPartial")
+          : t("backendIdle");
 
     if (info.activeBackend === "webgpu") {
       liveBackendStatus.textContent = `WebGPU · ${readyText}`;
@@ -814,7 +838,7 @@ async function initPopup(): Promise<void> {
       liveBackendStatus.textContent = `CPU WASM · ${readyText}`;
       liveBackendStatus.className = "live-indicator is-wasm";
     } else {
-      liveBackendStatus.textContent = `Uninitialized · ${readyText}`;
+      liveBackendStatus.textContent = `${t("backendUninitialized")} · ${readyText}`;
       liveBackendStatus.className = "live-indicator";
     }
 
@@ -827,7 +851,7 @@ async function initPopup(): Promise<void> {
   }
 
   function renderPills(status: AnalysisStatus): void {
-    const modeLabel = status.acquisitionMode ? MODE_LABELS[status.acquisitionMode] : "";
+    const modeLabel = status.acquisitionMode ? getModeLabel(status.acquisitionMode) : "";
     if (modeLabel) {
       modePill.textContent = modeLabel;
       modePill.classList.remove("hidden");
@@ -837,10 +861,10 @@ async function initPopup(): Promise<void> {
 
     backendPill.classList.remove("hidden", "is-webgpu", "is-wasm", "is-loading", "is-error");
     if (status.phase === "error") {
-      backendPill.textContent = "Error";
+      backendPill.textContent = t("pillError");
       backendPill.classList.add("is-error");
     } else if (status.fromCache && status.phase === "ready") {
-      backendPill.textContent = "Cache";
+      backendPill.textContent = t("pillCache");
     } else if (status.activeBackend === "webgpu") {
       backendPill.textContent = "WebGPU";
       backendPill.classList.add("is-webgpu");
@@ -848,7 +872,7 @@ async function initPopup(): Promise<void> {
       backendPill.textContent = "WASM";
       backendPill.classList.add("is-wasm");
     } else if (LOADING_PHASES.has(status.phase)) {
-      backendPill.textContent = "Loading";
+      backendPill.textContent = t("pillLoading");
       backendPill.classList.add("is-loading");
     } else {
       backendPill.classList.add("hidden");
@@ -863,12 +887,12 @@ async function initPopup(): Promise<void> {
       lastSegmentsRenderKey = "";
     }
 
-    segmentsCount.textContent = `Detected Segments (${segments.length})`;
+    segmentsCount.textContent = t("segmentsHeaderTitle", [segments.length]);
     const totalSaved = Math.round(
       segments.reduce((acc, s) => acc + Math.max(0, s.end - s.start), 0)
     );
     if (segments.length > 0 && totalSaved > 0) {
-      segmentsSaved.textContent = `Save ${totalSaved}s`;
+      segmentsSaved.textContent = t("segmentsSavedBadge", [totalSaved]);
       segmentsSaved.classList.remove("hidden");
     } else {
       segmentsSaved.classList.add("hidden");
@@ -921,7 +945,7 @@ async function initPopup(): Promise<void> {
 
       const nameEl = document.createElement("span");
       nameEl.className = "seg-name";
-      nameEl.textContent = meta?.shortName ?? seg.category;
+      nameEl.textContent = getCategoryShortName(seg.category);
 
       const confBadge = document.createElement("span");
       confBadge.className = "seg-conf-badge";
@@ -936,7 +960,7 @@ async function initPopup(): Promise<void> {
       const timeBtn = document.createElement("button");
       timeBtn.type = "button";
       timeBtn.className = "seg-time-btn";
-      timeBtn.title = "Seek to segment start";
+      timeBtn.title = t("segmentSeekTooltip");
       timeBtn.textContent = `${formatTimeMMSS(seg.start)} - ${formatTimeMMSS(seg.end)}`;
       timeBtn.addEventListener("click", (event) => {
         event.preventDefault();
@@ -950,7 +974,7 @@ async function initPopup(): Promise<void> {
       body.className = "seg-body";
 
       const reason = document.createElement("div");
-      reason.textContent = seg.reason.trim() || "Detected by local SponsorSkipperNet";
+      reason.textContent = formatSegmentReason(seg.reason, seg.confidence);
 
       const metaRow = document.createElement("div");
       metaRow.className = "seg-meta";
@@ -959,18 +983,18 @@ async function initPopup(): Promise<void> {
       metaInfo.className = "seg-meta-info";
 
       const confEl = document.createElement("span");
-      confEl.textContent = `Confidence ${confPct}%`;
+      confEl.textContent = t("segmentConfidenceLabel", [confPct]);
 
       const ruleTag = document.createElement("span");
       ruleTag.className = "seg-rule-tag";
-      ruleTag.textContent = ACTION_SHORT_LABELS[action];
+      ruleTag.textContent = getActionShortLabel(action);
 
       metaInfo.append(confEl, ruleTag);
 
       const jumpBtn = document.createElement("button");
       jumpBtn.type = "button";
       jumpBtn.className = "seg-jump-btn";
-      jumpBtn.textContent = "Seek Here";
+      jumpBtn.textContent = t("segmentSeekHereBtn");
       jumpBtn.addEventListener("click", () => {
         void sendToTab(activeTabId, { type: "SEEK_TO_TIME", time: seg.start });
       });
@@ -983,7 +1007,11 @@ async function initPopup(): Promise<void> {
   }
 
   function renderUsageStats(stats: LocalUsageStats): void {
-    statsSubtitle.textContent = `${stats.totalVideosScanned} scanned · ${formatElapsedDuration(stats.totalElapsedMs)} compute`;
+    lastUsageStats = stats;
+    statsSubtitle.textContent = t("statsSubtitle", [
+      stats.totalVideosScanned,
+      formatElapsedDuration(stats.totalElapsedMs),
+    ]);
     statScanned.textContent = formatAudioDuration(stats.totalAudioSecScanned);
     statSegments.textContent = String(stats.totalSegmentsFound);
     statSaved.textContent = formatAudioDuration(stats.totalTimeSavedSec);
@@ -1030,10 +1058,10 @@ async function initPopup(): Promise<void> {
     const parts: string[] = [];
     if (duration > 0 && scannedSec > 0) {
       const shown = Math.min(scannedSec, duration);
-      parts.push(`Scanned ${formatTimeMMSS(shown)} / ${formatTimeMMSS(duration)}`);
+      parts.push(t("metricsScanned", [formatTimeMMSS(shown), formatTimeMMSS(duration)]));
     }
     if (typeof status.videoElapsedMs === "number" && status.videoElapsedMs > 0) {
-      parts.push(`Inference ${formatElapsedDuration(status.videoElapsedMs)}`);
+      parts.push(t("metricsInference", [formatElapsedDuration(status.videoElapsedMs)]));
     }
 
     if (parts.length === 0) {
@@ -1059,10 +1087,10 @@ async function initPopup(): Promise<void> {
     videoEmptyState.classList.add("hidden");
     videoContent.classList.remove("hidden");
 
-    const titleText = status.title || "HTML5 Media";
+    const titleText = status.title || t("mediaTitleFallback");
     videoTitle.textContent = titleText;
     videoTitle.title = titleText;
-    videoIds.textContent = status.hostname || "Local Media";
+    videoIds.textContent = status.hostname || t("mediaHostFallback");
 
     renderPills(status);
 
@@ -1071,8 +1099,12 @@ async function initPopup(): Promise<void> {
     statusBadge.textContent = phaseInfo.label;
 
     const msgText = status.message?.trim() ?? "";
-    statusMessage.textContent = msgText && msgText !== phaseInfo.label ? `· ${msgText}` : "";
-    statusMessage.title = msgText;
+    const isDuplicateBatteryMsg =
+      status.phase === "paused_on_battery" &&
+      (msgText === BATTERY_PAUSE_MESSAGE || msgText === phaseInfo.label);
+    statusMessage.textContent =
+      msgText && msgText !== phaseInfo.label && !isDuplicateBatteryMsg ? `· ${msgText}` : "";
+    statusMessage.title = isDuplicateBatteryMsg ? phaseInfo.label : msgText;
 
     renderProgressAndMetrics(status);
 
@@ -1103,6 +1135,23 @@ async function initPopup(): Promise<void> {
     renderVideoStatus(resp?.ok && resp.status ? resp.status : null);
   }
 
+  function applyLanguageToPopup(): void {
+    applyDocumentI18n(document);
+    buildCategoryRulesUI();
+    updateComputeThrottleUI();
+    renderEnabledSitesList(currentSettings.enabledSites);
+    renderSiteAccessUI();
+    if (lastModelInfo) {
+      renderModelInfo(lastModelInfo);
+    }
+    if (lastUsageStats) {
+      renderUsageStats(lastUsageStats);
+    }
+    lastSegmentsRenderKey = "";
+    renderVideoStatus(lastStatus);
+  }
+
+  applyDocumentI18n(document);
   buildCategoryRulesUI();
 
   for (const btn of tabButtons) {
@@ -1110,6 +1159,15 @@ async function initPopup(): Promise<void> {
       switchTab(btn.dataset.tab as "tab-video" | "tab-settings");
     });
   }
+
+  selectUiLanguage.addEventListener("change", async () => {
+    const nextLang = sanitizeUiLanguage(selectUiLanguage.value);
+    currentSettings = await saveSettings({ uiLanguage: nextLang });
+    setUiLanguage(currentSettings.uiLanguage);
+    applyLanguageToPopup();
+    await broadcastSettingsToTabs(activeTabId, currentSettings);
+    window.setTimeout(() => void refreshActiveTabStatus(), 200);
+  });
 
   selectComputeThrottle.addEventListener("change", () => {
     updateComputeThrottleUI();
@@ -1210,14 +1268,14 @@ async function initPopup(): Promise<void> {
     const file = inputCustomHead.files?.[0];
     if (!file) return;
     if (!file.name.toLowerCase().endsWith(".onnx") || file.size <= 0) {
-      showToast("Please select a valid .onnx file", "err");
+      showToast(t("toastInvalidOnnx"), "err");
       return;
     }
 
     btnImportHead.disabled = true;
     btnResetHead.disabled = true;
     const prevText = customHeadStatus.textContent;
-    customHeadStatus.textContent = "Validating and loading custom ONNX head...";
+    customHeadStatus.textContent = t("headValidating");
 
     try {
       const buffer = await file.arrayBuffer();
@@ -1229,20 +1287,20 @@ async function initPopup(): Promise<void> {
       if (!reloadResp?.ok) {
         await clearCustomSponsorHead();
         await sendRuntimeMessage<ReloadSponsorHeadResponse>({ type: "RELOAD_SPONSOR_HEAD" });
-        customHeadStatus.textContent = prevText ?? "Built-in SponsorSkipperNet v1.2";
+        customHeadStatus.textContent = prevText ?? t("headBuiltinDefault");
         await refreshModelInfo();
-        showToast(reloadResp?.error || "Invalid custom head; reverted to built-in", "err");
+        showToast(reloadResp?.error || t("toastInvalidHeadReverted"), "err");
         return;
       }
 
       renderHeadInfo(reloadResp.headInfo ?? savedInfo);
       await refreshModelInfo();
-      showToast("Loaded custom ONNX head and cleared old cache", "ok");
+      showToast(t("toastCustomHeadLoaded"), "ok");
     } catch (err) {
       await clearCustomSponsorHead().catch(() => undefined);
       await sendRuntimeMessage<ReloadSponsorHeadResponse>({ type: "RELOAD_SPONSOR_HEAD" });
       await refreshModelInfo();
-      showToast(`Import failed: ${err instanceof Error ? err.message : String(err)}`, "err");
+      showToast(t("toastImportFailed", [err instanceof Error ? err.message : String(err)]), "err");
     } finally {
       btnImportHead.disabled = false;
     }
@@ -1259,9 +1317,9 @@ async function initPopup(): Promise<void> {
       if (resp?.ok) {
         if (resp.headInfo) renderHeadInfo(resp.headInfo);
         await refreshModelInfo();
-        showToast("Restored built-in SponsorSkipperNet head", "ok");
+        showToast(t("toastBuiltinHeadRestored"), "ok");
       } else {
-        showToast(resp?.error || "Failed to restore built-in head", "err");
+        showToast(resp?.error || t("toastRestoreHeadFailed"), "err");
       }
     } finally {
       btnImportHead.disabled = false;
@@ -1271,10 +1329,17 @@ async function initPopup(): Promise<void> {
   btnSaveSettings.addEventListener("click", async () => {
     const patch = readSettingsForm();
     currentSettings = await saveSettings(patch);
+    setUiLanguage(currentSettings.uiLanguage);
+    applyDocumentI18n(document);
+    buildCategoryRulesUI();
     populateSettingsForm(currentSettings);
+    renderSiteAccessUI();
+    if (lastModelInfo) renderModelInfo(lastModelInfo);
+    if (lastUsageStats) renderUsageStats(lastUsageStats);
     await broadcastSettingsToTabs(activeTabId, currentSettings);
+    lastSegmentsRenderKey = "";
     if (lastStatus) renderVideoStatus(lastStatus);
-    showToast("Settings saved", "ok");
+    showToast(t("toastSettingsSaved"), "ok");
     window.setTimeout(() => void refreshActiveTabStatus(), 220);
   });
 
@@ -1282,7 +1347,7 @@ async function initPopup(): Promise<void> {
     btnClearCache.disabled = true;
     const resp = await sendRuntimeMessage<{ ok: boolean }>({ type: "CLEAR_CACHE" });
     btnClearCache.disabled = false;
-    showToast(resp?.ok ? "Local prediction cache cleared" : "Failed to clear cache", resp?.ok ? "ok" : "err");
+    showToast(resp?.ok ? t("toastCacheCleared") : t("toastClearCacheFailed"), resp?.ok ? "ok" : "err");
   });
 
   btnResetStats.addEventListener("click", async () => {
@@ -1291,9 +1356,9 @@ async function initPopup(): Promise<void> {
     btnResetStats.disabled = false;
     if (resp?.ok) {
       renderUsageStats(resp.stats ?? createEmptyLocalStats());
-      showToast("Local stats reset", "ok");
+      showToast(t("toastStatsReset"), "ok");
     } else {
-      showToast("Failed to reset stats", "err");
+      showToast(t("toastResetStatsFailed"), "err");
     }
   });
 
@@ -1302,6 +1367,9 @@ async function initPopup(): Promise<void> {
   activeHostname = extractSupportedHostname(tab?.url);
 
   currentSettings = await loadSettings();
+  setUiLanguage(currentSettings.uiLanguage);
+  applyDocumentI18n(document);
+  buildCategoryRulesUI();
   populateSettingsForm(currentSettings);
   if (activeHostname && isActiveSiteDisabled()) {
     activeSitePolicy = await probeActiveTabSitePolicy(activeTabId);

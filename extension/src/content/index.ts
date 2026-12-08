@@ -85,7 +85,8 @@ import {
   sliceWebmForDecoding,
 } from "../core/webm";
 import { DEFAULT_SETTINGS } from "../shared/categories";
-import { BATTERY_PAUSE_MESSAGE, MEDIA_HOOK_CHANNEL } from "../shared/messages";
+import { setUiLanguage, t } from "../shared/i18n";
+import { MEDIA_HOOK_CHANNEL } from "../shared/messages";
 import type {
   BatteryPauseChanged,
   BatteryPauseState,
@@ -680,8 +681,8 @@ function bootstrap(): void {
     isEnabledForCurrentPage(settings) ? settings : { ...settings, enabled: false };
   const getDisabledReason = (settings: ExtensionSettings): string =>
     !isSiteEnabled(pageHostname, settings.enabledSites)
-      ? `Disabled on ${pageHostname}`
-      : "SponsorSkipperNet is paused";
+      ? t("statusDisabledOnSite", [pageHostname])
+      : t("statusPausedGlobally");
 
   const sniffer = new GenericMediaSniffer();
   const backoff = new SpeculativeBackoffController();
@@ -890,7 +891,7 @@ function bootstrap(): void {
     if (batteryPaused && settings.enabled && isSiteEnabled(pageHostname, settings.enabledSites)) {
       reportStatus({
         phase: "paused_on_battery",
-        message: BATTERY_PAUSE_MESSAGE,
+        message: t("phasePausedOnBattery"),
         acquisitionMode: "idle",
         activeBackend: "unknown",
         segments: [],
@@ -1219,11 +1220,11 @@ function bootstrap(): void {
   function formatThrottleLabel(): string {
     switch (currentSettings.computeThrottleMode) {
       case "quiet":
-        return "Quiet";
+        return t("statusThrottleQuiet");
       case "eco":
-        return "Eco";
+        return t("statusThrottleEco");
       case "custom":
-        return "Custom";
+        return t("statusThrottleCustom");
       default:
         return "";
     }
@@ -1242,21 +1243,23 @@ function bootstrap(): void {
     const backend = formatBackendLabel(activeBackend);
     const throttle = formatThrottleLabel();
     const parts = [pct > 0 ? `${pct}%` : "", backend, throttle].filter(Boolean);
-    return parts.length > 0 ? `Scanning locally (${parts.join(" · ")})...` : "Scanning locally...";
+    return parts.length > 0
+      ? t("statusScanningWithDetails", [parts.join(" · ")])
+      : t("statusScanning");
   }
 
   function buildBufferedMessage(decision: ScanHoldDecision): string {
     if (decision.reason === "video_paused") {
       const mins = Math.max(1, Math.round(decision.leadAheadSec / 60));
       return decision.leadAheadSec >= 60
-        ? `Paused while video is paused (${mins}m buffered)`
-        : "Paused while video is paused";
+        ? t("statusPausedWhileVideoPausedBuffered", [mins])
+        : t("statusPausedWhileVideoPaused");
     }
     const mins = Math.max(1, Math.round(decision.leadAheadSec / 60));
     const throttle = formatThrottleLabel();
     return throttle
-      ? `Buffered ${mins}m ahead (${throttle}) · waiting for playback`
-      : `Buffered ${mins}m ahead · waiting for playback`;
+      ? t("statusBufferedWithThrottle", [mins, throttle])
+      : t("statusBuffered", [mins]);
   }
 
   function waitForScanEvent(ms: number, signal: AbortSignal): Promise<void> {
@@ -1367,14 +1370,16 @@ function bootstrap(): void {
     const segCount = currentSegments.length;
     const partial = duration > 0 && !isFullMediaCovered(scannedRanges, duration);
     if (partial) {
-      return segCount > 0
-        ? `Scanned ${formatTimeMMSS(totalScanned)} / ${formatTimeMMSS(duration)} · ${segCount} segment${segCount === 1 ? "" : "s"}`
-        : `Scanned ${formatTimeMMSS(totalScanned)} / ${formatTimeMMSS(duration)} · No sponsors yet`;
+      const scannedStr = formatTimeMMSS(totalScanned);
+      const durStr = formatTimeMMSS(duration);
+      if (segCount === 1) return t("statusPartialSegmentsOne", [scannedStr, durStr]);
+      if (segCount > 1) return t("statusPartialSegmentsMany", [scannedStr, durStr, segCount]);
+      return t("statusPartialNoSponsors", [scannedStr, durStr]);
     }
-    const prefix = cachedFlag ? "Cached locally" : "Full scan complete";
-    return segCount > 0
-      ? `${prefix} · ${segCount} segment${segCount === 1 ? "" : "s"}`
-      : `${prefix} · No sponsors detected`;
+    const prefix = cachedFlag ? t("statusCachedPrefix") : t("statusFullScanPrefix");
+    if (segCount === 1) return t("statusReadySegmentsOne", [prefix]);
+    if (segCount > 1) return t("statusReadySegmentsMany", [prefix, segCount]);
+    return t("statusReadyNoSponsors", [prefix]);
   }
 
   function reportStatus(
@@ -1409,7 +1414,7 @@ function bootstrap(): void {
     isMseFlushRunning = false;
     reportStatus({
       phase: "error",
-      message: "Local model unavailable",
+      message: t("statusLocalModelUnavailable"),
       error: msg,
     });
   }
@@ -2300,7 +2305,7 @@ function bootstrap(): void {
         reportStatus({
           phase: "fetching_audio",
           progress: computeScanProgress(getEffectiveDuration()),
-          message: "Probing audio stream for local scan...",
+          message: t("statusProbingAudio"),
         });
 
         // Strategy B: Sequential segment URL template guessing (e.g. seg-12.m4s, ?sq=12)
@@ -3110,7 +3115,7 @@ function bootstrap(): void {
       reportStatus({
         phase: "listening_live",
         progress: computeScanProgress(getEffectiveDuration()),
-        message: "Live local audio capture active...",
+        message: t("statusLiveCaptureActive"),
       });
 
       const session = new LiveAudioCaptureSession(mediaEl, {
@@ -3134,7 +3139,7 @@ function bootstrap(): void {
               reportStatus({
                 phase: isFullMediaCovered(scannedRanges, dur) ? "ready" : "listening_live",
                 progress: computeScanProgress(dur),
-                message: `Live scanning (${computeScanProgress(dur)}%) · ${currentSegments.length} segments`,
+                message: t("statusLiveScanning", [computeScanProgress(dur), currentSegments.length]),
               });
             })
             .catch((err) => {
@@ -3153,7 +3158,7 @@ function bootstrap(): void {
       reportStatus({
         phase: "idle",
         progress: computeScanProgress(getEffectiveDuration()),
-        message: "Waiting for playback or audio stream...",
+        message: t("statusWaitingPlaybackOrStream"),
       });
       const onPlaying = () => {
         detachPendingPlayListener();
@@ -3462,7 +3467,7 @@ function bootstrap(): void {
       skipController.setAdSuspended(true);
       reportStatus({
         phase: "detecting_media",
-        message: "Waiting for ad break to finish...",
+        message: t("statusWaitingAdBreak"),
         segments: [],
         scannedRanges: [],
       });
@@ -3478,6 +3483,7 @@ function bootstrap(): void {
       if (isStale(gen, signal)) return;
       settingsLoaded = true;
       currentSettings = settings;
+      setUiLanguage(settings.uiLanguage);
 
       if (!isEnabledForCurrentPage(settings)) {
         skipController.setSettings(toEffectiveSettings(settings));
@@ -3496,7 +3502,7 @@ function bootstrap(): void {
       if (afterSpaNavigation && (staleSpaVideoSrc || staleSpaDuration > 0)) {
         reportStatus({
           phase: "detecting_media",
-          message: "Waiting for next media...",
+          message: t("statusWaitingNextMedia"),
           segments: [],
           scannedRanges: [],
         });
@@ -3545,7 +3551,7 @@ function bootstrap(): void {
         skipController.setAdSuspended(true);
         reportStatus({
           phase: "detecting_media",
-          message: "Waiting for ad break to finish...",
+          message: t("statusWaitingAdBreak"),
           segments: [],
           scannedRanges: [],
         });
@@ -3660,7 +3666,7 @@ function bootstrap(): void {
       if (!settings.autoAnalyzeOnOpen && !forceRefresh) {
         reportStatus({
           phase: "idle",
-          message: "Ready to scan (click Re-scan in popup)",
+          message: t("statusReadyToScanManual"),
         });
         return;
       }
@@ -3673,7 +3679,7 @@ function bootstrap(): void {
       if (!modelInfo?.ok || !modelInfo.encoderLoaded || !modelInfo.headLoaded) {
         reportStatus({
           phase: "loading_model",
-          message: "Loading local ONNX model...",
+          message: t("statusLoadingModel"),
         });
       }
 
@@ -3686,7 +3692,7 @@ function bootstrap(): void {
       if (!hasDirectHttpSrc && sniffer.getRankedAudioCandidates().length === 0) {
         reportStatus({
           phase: "detecting_media",
-          message: "Waiting for audio stream...",
+          message: t("statusWaitingAudioStream"),
         });
         await waitForStreamSignal(4500, signal);
         if (isStale(gen, signal)) return;
@@ -3760,7 +3766,7 @@ function bootstrap(): void {
       }
       reportStatus({
         phase: "error",
-        message: "Local scan failed",
+        message: t("statusLocalScanFailed"),
         error: msg,
       });
     } finally {
@@ -3945,8 +3951,10 @@ function bootstrap(): void {
             const prevEffectiveEnabled = isEnabledForCurrentPage(currentSettings);
             const prevSponsorTh = currentSettings.sponsorThreshold;
             const prevOtherTh = currentSettings.otherThreshold;
+            const prevLang = currentSettings.uiLanguage;
             settingsLoaded = true;
             currentSettings = next;
+            setUiLanguage(next.uiLanguage);
             notifyScanControlChange();
             const nextEffectiveEnabled = isEnabledForCurrentPage(next);
             if (!nextEffectiveEnabled || currentPhase !== "paused_on_battery") {
@@ -3967,6 +3975,27 @@ function bootstrap(): void {
               filledMask
             ) {
               void repredictFromMemory(generation).catch(() => undefined);
+            } else if (prevLang !== next.uiLanguage && currentMediaKey) {
+              const dur = getEffectiveDuration();
+              if (currentPhase === "ready") {
+                reportStatus({
+                  phase: "ready",
+                  progress: 100,
+                  fromCache,
+                  message: buildReadyMessage(dur, fromCache),
+                });
+              } else if (currentPhase === "scanning_local") {
+                reportStatus({
+                  phase: "scanning_local",
+                  progress: computeScanProgress(dur),
+                  message: buildScanningMessage(dur),
+                });
+              } else if (currentPhase === "idle" && !next.autoAnalyzeOnOpen) {
+                reportStatus({
+                  phase: "idle",
+                  message: t("statusReadyToScanManual"),
+                });
+              }
             }
             sendResponse({ ok: true });
           })();
@@ -4249,6 +4278,7 @@ function bootstrap(): void {
     void loadSettings()
       .then(async (settings) => {
         currentSettings = settings;
+        setUiLanguage(settings.uiLanguage);
         await loadInitialBatteryPause(settings);
         skipController.setSettings(toEffectiveSettings(settings));
         if (batteryPaused) reportDisabled(settings);

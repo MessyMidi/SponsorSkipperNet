@@ -8,6 +8,7 @@ import {
 } from "../core/progress-bar-finder";
 import { mergeTimeRanges } from "../core/scan-window";
 import { CATEGORY_MAP } from "../shared/categories";
+import { getCategoryShortName } from "../shared/i18n";
 import type {
   ExtensionSettings,
   SponsorSegment,
@@ -600,7 +601,7 @@ export class PlayerUI {
     dot.className = "ssn-tooltip-dot";
     dot.style.backgroundColor = meta?.color ?? "#00d400";
 
-    const label = `${meta?.shortName ?? matched.category} · ${formatTimeMMSS(matched.start)}-${formatTimeMMSS(matched.end)} (${Math.round(matched.confidence * 100)}%)`;
+    const label = `${getCategoryShortName(matched.category)} · ${formatTimeMMSS(matched.start)}-${formatTimeMMSS(matched.end)} (${Math.round(matched.confidence * 100)}%)`;
     this.tooltipEl.replaceChildren(dot, document.createTextNode(label));
 
     const clampedLeft = Math.max(16, Math.min(window.innerWidth - 16, event.clientX));

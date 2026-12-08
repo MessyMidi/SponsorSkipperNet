@@ -1,0 +1,692 @@
+{
+  "extName": {
+    "message": "SponsorSkipperNet",
+    "description": "Extension display name"
+  },
+  "extShortName": {
+    "message": "SponsorSkipperNet",
+    "description": "Extension short name"
+  },
+  "extDescription": {
+    "message": "纯本地 AI 听声音自动跳过视频中的中文口播赞助、片头、片尾与推广片段。",
+    "description": "Extension short description"
+  },
+  "headerMasterToggleTitle": {
+    "message": "全局启用或暂停 SponsorSkipperNet"
+  },
+  "tabCurrentMedia": {
+    "message": "当前媒体"
+  },
+  "tabSettings": {
+    "message": "设置"
+  },
+  "siteDisabledByDefaultBadge": {
+    "message": "默认未启用"
+  },
+  "siteDisabledBySiteBadge": {
+    "message": "已被网站禁用"
+  },
+  "siteDisabledDefaultDesc": {
+    "message": "SponsorSkipperNet 默认仅在 $1 启用，其他网站需你手动开启后才会运行。"
+  },
+  "siteDisabledBySiteDesc": {
+    "message": "$1 已禁止在本页面启用 SponsorSkipperNet。"
+  },
+  "siteEnableDefaultBtn": {
+    "message": "在此网站启用"
+  },
+  "siteEnableHostBtn": {
+    "message": "在 $1 上启用"
+  },
+  "siteDisabledBySiteBtn": {
+    "message": "已被网站禁用"
+  },
+  "siteUntestedBadge": {
+    "message": "未测试"
+  },
+  "siteUntestedTitle": {
+    "message": "未测试网站 — 由你手动启用"
+  },
+  "siteDisableBtn": {
+    "message": "停用"
+  },
+  "siteDefaultBadge": {
+    "message": "默认"
+  },
+  "siteRemoveBtn": {
+    "message": "移除"
+  },
+  "toastSiteDisabled": {
+    "message": "已在 $1 停用"
+  },
+  "modalUntestedBadge": {
+    "message": "未测试网站"
+  },
+  "modalUntestedTitle": {
+    "message": "要在此网站启用吗？"
+  },
+  "modalUntestedBody": {
+    "message": "SponsorSkipperNet 尚未在 $1 上测试。虽然在标准 HTML5 播放器上通常可用，但仍可能出现漏检、误跳或影响播放的情况，请自行评估后启用。"
+  },
+  "modalSiteWarnBadge": {
+    "message": "⚠ 网站不建议启用"
+  },
+  "modalSiteWarnTitle": {
+    "message": "此网站不建议使用 SponsorSkipperNet"
+  },
+  "modalSiteWarnLead": {
+    "message": "$1 建议不要在本页面使用 SponsorSkipperNet。"
+  },
+  "modalSiteWarnBody": {
+    "message": "在此启用 SponsorSkipperNet 可能会影响播放或网站正常功能，请确认后再继续。"
+  },
+  "modalCancelBtn": {
+    "message": "取消"
+  },
+  "modalEnableAnywayBtn": {
+    "message": "仍然启用"
+  },
+  "emptyNoMediaTitle": {
+    "message": "未检测到视频或音频"
+  },
+  "emptyNoMediaDesc": {
+    "message": "请打开包含视频或音频播放器的页面。"
+  },
+  "emptyOpenYoutubeDesc": {
+    "message": "请打开 youtube.com 或已启用网站中的视频/音频页面。"
+  },
+  "emptyWaitingMediaDesc": {
+    "message": "正在等待视频或音频播放器加载；如页面此前已打开，可尝试刷新页面。"
+  },
+  "mediaTitleFallback": {
+    "message": "HTML5 媒体"
+  },
+  "mediaHostFallback": {
+    "message": "本地媒体"
+  },
+  "statusWaitingLocalScan": {
+    "message": "等待本地扫描"
+  },
+  "btnRescan": {
+    "message": "重新扫描"
+  },
+  "segmentsHeaderTitle": {
+    "message": "检测到的片段 ($1)"
+  },
+  "segmentsSavedBadge": {
+    "message": "可省 $1 秒"
+  },
+  "segmentsEmpty": {
+    "message": "未检测到可跳过片段"
+  },
+  "segmentSeekTooltip": {
+    "message": "跳转到片段起点"
+  },
+  "segmentFallbackReason": {
+    "message": "由本地 SponsorSkipperNet 模型识别"
+  },
+  "segmentLocalAiConfidence": {
+    "message": "本地 AI 置信度 $1%"
+  },
+  "segmentConfidenceLabel": {
+    "message": "置信度 $1%"
+  },
+  "segmentSeekHereBtn": {
+    "message": "跳转到此处"
+  },
+  "metricsScanned": {
+    "message": "已扫描 $1 / $2"
+  },
+  "metricsInference": {
+    "message": "推理耗时 $1"
+  },
+  "statsAriaLabel": {
+    "message": "本地统计"
+  },
+  "statsTitle": {
+    "message": "本地统计"
+  },
+  "statsSubtitle": {
+    "message": "已扫描 $1 个 · 推理 $2"
+  },
+  "statsScannedTooltip": {
+    "message": "累计分析音频时长"
+  },
+  "statsScannedLabel": {
+    "message": "已扫描"
+  },
+  "statsSegmentsTooltip": {
+    "message": "累计识别片段数"
+  },
+  "statsSegmentsLabel": {
+    "message": "片段数"
+  },
+  "statsSavedTooltip": {
+    "message": "累计跳过播放时长"
+  },
+  "statsSavedLabel": {
+    "message": "节省时间"
+  },
+  "phaseDetectingMedia": {
+    "message": "检测媒体中"
+  },
+  "phaseLoadingModel": {
+    "message": "加载模型中"
+  },
+  "phaseFetchingAudio": {
+    "message": "预取音频中"
+  },
+  "phaseScanningLocal": {
+    "message": "本地扫描中"
+  },
+  "phaseBuffered": {
+    "message": "已超前缓冲"
+  },
+  "phaseListeningLive": {
+    "message": "实时捕获中"
+  },
+  "phaseReady": {
+    "message": "扫描完成"
+  },
+  "phaseDisabled": {
+    "message": "已暂停"
+  },
+  "phasePausedOnBattery": {
+    "message": "电池供电时已暂停"
+  },
+  "phaseError": {
+    "message": "错误"
+  },
+  "phaseIdle": {
+    "message": "空闲"
+  },
+  "modePrefetch": {
+    "message": "预取"
+  },
+  "modeMse": {
+    "message": "MSE 捕获"
+  },
+  "modeDirect": {
+    "message": "直连流"
+  },
+  "modeLive": {
+    "message": "实时监听"
+  },
+  "modeCache": {
+    "message": "缓存"
+  },
+  "pillError": {
+    "message": "错误"
+  },
+  "pillCache": {
+    "message": "缓存"
+  },
+  "pillLoading": {
+    "message": "加载中"
+  },
+  "actionAuto": {
+    "message": "自动跳过"
+  },
+  "actionManual": {
+    "message": "手动提示"
+  },
+  "actionOverlay": {
+    "message": "仅进度条标色"
+  },
+  "actionDisabled": {
+    "message": "关闭"
+  },
+  "actionShortAuto": {
+    "message": "自动跳过"
+  },
+  "actionShortManual": {
+    "message": "手动提示"
+  },
+  "actionShortOverlay": {
+    "message": "仅标色"
+  },
+  "actionShortDisabled": {
+    "message": "关闭"
+  },
+  "catSponsorName": {
+    "message": "赞助 / 商业推广"
+  },
+  "catSponsorShort": {
+    "message": "赞助"
+  },
+  "catSponsorDesc": {
+    "message": "恰饭口播、商业植入、带货推广与优惠码口播"
+  },
+  "catSelfpromoName": {
+    "message": "自我推广"
+  },
+  "catSelfpromoShort": {
+    "message": "自推"
+  },
+  "catSelfpromoDesc": {
+    "message": "创作者周边、付费课程、专栏或频道会员推广"
+  },
+  "catInteractionName": {
+    "message": "互动提醒"
+  },
+  "catInteractionShort": {
+    "message": "互动"
+  },
+  "catInteractionDesc": {
+    "message": "求点赞、订阅、评论、转发或开启通知等互动引导"
+  },
+  "catIntroName": {
+    "message": "片头 / 过场"
+  },
+  "catIntroShort": {
+    "message": "片头"
+  },
+  "catIntroDesc": {
+    "message": "较长的开场片头、过场动画或非正片闲聊"
+  },
+  "catOutroName": {
+    "message": "片尾 / 结束画面"
+  },
+  "catOutroShort": {
+    "message": "片尾"
+  },
+  "catOutroDesc": {
+    "message": "片尾致谢、鸣谢名单、下期预告与结束画面"
+  },
+  "settingsInferencePower": {
+    "message": "推理与功耗"
+  },
+  "settingsBackendLabel": {
+    "message": "推理后端"
+  },
+  "settingsBackendAuto": {
+    "message": "自动（优先 WebGPU）"
+  },
+  "settingsBackendWebgpu": {
+    "message": "仅 WebGPU"
+  },
+  "settingsBackendWasm": {
+    "message": "仅 CPU WASM"
+  },
+  "settingsBackendChecking": {
+    "message": "检测中..."
+  },
+  "backendReady": {
+    "message": "就绪"
+  },
+  "backendPartial": {
+    "message": "部分就绪"
+  },
+  "backendIdle": {
+    "message": "未加载"
+  },
+  "backendUninitialized": {
+    "message": "未初始化"
+  },
+  "backendErrorPrefix": {
+    "message": "错误：$1"
+  },
+  "settingsComputeLimitLabel": {
+    "message": "算力限制"
+  },
+  "settingsThrottleFull": {
+    "message": "全速扫描（默认）"
+  },
+  "settingsThrottleQuiet": {
+    "message": "静音均衡（约 5× 实时，≤20% 占空比）"
+  },
+  "settingsThrottleEco": {
+    "message": "极静节能（CPU WASM，约 3× 实时）"
+  },
+  "settingsThrottleCustom": {
+    "message": "自定义限速"
+  },
+  "throttleHintFull": {
+    "message": "不限速，尽快扫描完整视频以第一时间给出全部标记。"
+  },
+  "throttleHintQuiet": {
+    "message": "在每 30 秒音频块之间插入冷却间隔（约 5× 实时、≤20% 占空比），保持显卡/风扇安静且不损失精度。"
+  },
+  "throttleHintEco": {
+    "message": "使用单线程 CPU WASM 限速推理（约 3× 实时、≤25% 占空比），避免唤醒独立显卡。"
+  },
+  "throttleHintCustom": {
+    "message": "自定义推理倍率上限（0 为不限）与每 30 秒分块间的计算占空比上限。"
+  },
+  "settingsSpeedCapLabel": {
+    "message": "速率上限（倍，0=不限）"
+  },
+  "settingsMaxDutyLabel": {
+    "message": "最大占空比 (%)"
+  },
+  "settingsScanLookaheadLabel": {
+    "message": "超前扫描范围"
+  },
+  "settingsLookaheadFull": {
+    "message": "完整视频（默认 · 精度最高）"
+  },
+  "settingsLookaheadMin": {
+    "message": "领先当前播放 $1 分钟"
+  },
+  "settingsPauseWhenVideoPaused": {
+    "message": "视频暂停时暂停后台扫描"
+  },
+  "settingsPauseWhenVideoPausedTitle": {
+    "message": "超前缓冲至少 3 分钟后，视频暂停期间同步暂停后台扫描。"
+  },
+  "settingsWebgpuLowPower": {
+    "message": "优先使用低功耗核显（WebGPU）"
+  },
+  "settingsWebgpuLowPowerTitle": {
+    "message": "向浏览器请求低功耗 WebGPU 设备（如双显卡笔记本/台式机上的核显）。"
+  },
+  "settingsThresholds": {
+    "message": "置信度阈值"
+  },
+  "settingsSponsorThreshold": {
+    "message": "赞助广告"
+  },
+  "settingsPresetHighRecall": {
+    "message": "高召回 (0.80)"
+  },
+  "settingsPresetRecommended": {
+    "message": "推荐 (0.85)"
+  },
+  "settingsPresetStrict": {
+    "message": "严格 (0.90)"
+  },
+  "settingsOtherThreshold": {
+    "message": "其他类别"
+  },
+  "settingsSkipRules": {
+    "message": "跳过规则"
+  },
+  "settingsDetectionHead": {
+    "message": "检测头模型"
+  },
+  "headBuiltinDefault": {
+    "message": "内置 SponsorSkipperNet v1.2"
+  },
+  "headBuiltinPrefix": {
+    "message": "内置 "
+  },
+  "headCustomPrefix": {
+    "message": "自定义：$1"
+  },
+  "btnImportModel": {
+    "message": "导入模型 (.onnx)"
+  },
+  "btnReset": {
+    "message": "恢复默认"
+  },
+  "headValidating": {
+    "message": "正在校验并加载自定义 ONNX 检测头..."
+  },
+  "settingsSiteAccess": {
+    "message": "网站权限"
+  },
+  "settingsSiteAccessHint": {
+    "message": "默认仅在 youtube.com 启用，其他网站手动开启后会保存在此列表。"
+  },
+  "settingsSkipNotices": {
+    "message": "跳过提示"
+  },
+  "settingsShowSkipNotice": {
+    "message": "自动跳过后显示撤销提示"
+  },
+  "settingsShowSkipNoticeTitle": {
+    "message": "自动跳过时在播放器右下角弹出提示卡片，支持一键或按 Enter 撤销。"
+  },
+  "settingsAdvanceSkipNotice": {
+    "message": "自动跳过前显示倒计时预告"
+  },
+  "settingsAdvanceSkipNoticeTitle": {
+    "message": "即将自动跳过前提前显示倒计时预告，方便提前取消跳过。"
+  },
+  "settingsNoticeStyleLabel": {
+    "message": "提示样式"
+  },
+  "settingsNoticeStyleFadedAuto": {
+    "message": "自动跳过半透明紧凑（默认）"
+  },
+  "settingsNoticeStyleFadedAll": {
+    "message": "全部提示半透明紧凑"
+  },
+  "settingsNoticeStyleMiniAuto": {
+    "message": "自动跳过紧凑模式"
+  },
+  "settingsNoticeStyleMiniAll": {
+    "message": "全部提示紧凑模式"
+  },
+  "settingsNoticeStyleFull": {
+    "message": "完整展开模式"
+  },
+  "settingsPreviewLeadLabel": {
+    "message": "预告提前时间（秒）"
+  },
+  "settingsUndoNoticeLabel": {
+    "message": "撤销提示时长（秒）"
+  },
+  "settingsGeneral": {
+    "message": "常规"
+  },
+  "settingsUiLanguageLabel": {
+    "message": "界面语言"
+  },
+  "settingsUiLanguageAuto": {
+    "message": "跟随浏览器"
+  },
+  "settingsUiLanguageZhCn": {
+    "message": "简体中文"
+  },
+  "settingsUiLanguageEn": {
+    "message": "English"
+  },
+  "settingsEnableExtension": {
+    "message": "启用扩展"
+  },
+  "settingsPauseOnBattery": {
+    "message": "电池供电时暂停"
+  },
+  "settingsPauseOnBatteryTitle": {
+    "message": "使用电池供电时自动暂停扫描与跳过，接通电源后自动恢复。"
+  },
+  "settingsAutoAnalyze": {
+    "message": "打开页面时自动扫描"
+  },
+  "settingsSpeculativePrefetch": {
+    "message": "提前预取音频以加速扫描"
+  },
+  "settingsSkipOnSeek": {
+    "message": "手动拖动进度条到片段内也自动跳过"
+  },
+  "settingsCacheTtlLabel": {
+    "message": "本地缓存有效期（小时）"
+  },
+  "btnSaveSettings": {
+    "message": "保存设置"
+  },
+  "btnClearCache": {
+    "message": "清除缓存"
+  },
+  "btnResetStats": {
+    "message": "重置统计"
+  },
+  "toastInvalidOnnx": {
+    "message": "请选择有效的 .onnx 模型文件"
+  },
+  "toastInvalidHeadReverted": {
+    "message": "自定义检测头无效，已恢复内置模型"
+  },
+  "toastCustomHeadLoaded": {
+    "message": "已加载自定义 ONNX 检测头并清除旧缓存"
+  },
+  "toastImportFailed": {
+    "message": "导入失败：$1"
+  },
+  "toastBuiltinHeadRestored": {
+    "message": "已恢复内置 SponsorSkipperNet 检测头"
+  },
+  "toastRestoreHeadFailed": {
+    "message": "恢复内置检测头失败"
+  },
+  "toastSettingsSaved": {
+    "message": "设置已保存"
+  },
+  "toastCacheCleared": {
+    "message": "已清除本地识别缓存"
+  },
+  "toastClearCacheFailed": {
+    "message": "清除缓存失败"
+  },
+  "toastStatsReset": {
+    "message": "已重置本地统计"
+  },
+  "toastResetStatsFailed": {
+    "message": "重置统计失败"
+  },
+  "statusDisabledOnSite": {
+    "message": "已在 $1 停用"
+  },
+  "statusPausedGlobally": {
+    "message": "SponsorSkipperNet 已暂停"
+  },
+  "statusLocalModelUnavailable": {
+    "message": "本地模型不可用"
+  },
+  "statusThrottleQuiet": {
+    "message": "静音"
+  },
+  "statusThrottleEco": {
+    "message": "节能"
+  },
+  "statusThrottleCustom": {
+    "message": "自定义"
+  },
+  "statusScanningWithDetails": {
+    "message": "正在本地扫描（$1）..."
+  },
+  "statusScanning": {
+    "message": "正在本地扫描..."
+  },
+  "statusPausedWhileVideoPausedBuffered": {
+    "message": "视频已暂停，扫描暂歇（已超前缓冲 $1 分钟）"
+  },
+  "statusPausedWhileVideoPaused": {
+    "message": "视频已暂停，扫描暂歇"
+  },
+  "statusBufferedWithThrottle": {
+    "message": "已超前缓冲 $1 分钟（$2）· 等待播放推进"
+  },
+  "statusBuffered": {
+    "message": "已超前缓冲 $1 分钟 · 等待播放推进"
+  },
+  "statusPartialSegmentsOne": {
+    "message": "已扫描 $1 / $2 · 1 个片段"
+  },
+  "statusPartialSegmentsMany": {
+    "message": "已扫描 $1 / $2 · $3 个片段"
+  },
+  "statusPartialNoSponsors": {
+    "message": "已扫描 $1 / $2 · 暂未发现赞助"
+  },
+  "statusCachedPrefix": {
+    "message": "已读取本地缓存"
+  },
+  "statusFullScanPrefix": {
+    "message": "完整扫描完成"
+  },
+  "statusReadySegmentsOne": {
+    "message": "$1 · 1 个片段"
+  },
+  "statusReadySegmentsMany": {
+    "message": "$1 · $2 个片段"
+  },
+  "statusReadyNoSponsors": {
+    "message": "$1 · 未发现赞助片段"
+  },
+  "statusProbingAudio": {
+    "message": "正在探测音频流以准备本地扫描..."
+  },
+  "statusLiveCaptureActive": {
+    "message": "已启动本地实时音频捕获..."
+  },
+  "statusLiveScanning": {
+    "message": "实时扫描中（$1%）· $2 个片段"
+  },
+  "statusWaitingPlaybackOrStream": {
+    "message": "等待视频播放或音频流加载..."
+  },
+  "statusWaitingAdBreak": {
+    "message": "等待贴片广告结束..."
+  },
+  "statusWaitingNextMedia": {
+    "message": "等待下一个媒体加载..."
+  },
+  "statusReadyToScanManual": {
+    "message": "就绪（可在弹窗中点击「重新扫描」）"
+  },
+  "statusLoadingModel": {
+    "message": "正在加载本地 ONNX 模型..."
+  },
+  "statusWaitingAudioStream": {
+    "message": "等待音频流..."
+  },
+  "statusLocalScanFailed": {
+    "message": "本地扫描失败"
+  },
+  "noticeTitleUpcoming": {
+    "message": "即将跳过$1"
+  },
+  "noticeTitleSkipped": {
+    "message": "已跳过$1"
+  },
+  "noticeTitlePrompt": {
+    "message": "跳过$1？"
+  },
+  "noticeActionDontSkip": {
+    "message": "不跳过"
+  },
+  "noticeActionSkip": {
+    "message": "跳过"
+  },
+  "noticeActionUndo": {
+    "message": "撤销"
+  },
+  "noticeActionSkipNow": {
+    "message": "立即跳过"
+  },
+  "noticeActionReskip": {
+    "message": "重新跳过"
+  },
+  "noticeExpandAria": {
+    "message": "展开折叠的跳过提示"
+  },
+  "noticeDismissAria": {
+    "message": "关闭提示"
+  },
+  "noticeHideBtn": {
+    "message": "不再提示"
+  },
+  "noticeHideTitle": {
+    "message": "不再显示自动跳过提示"
+  },
+  "noticeCountdownUpcomingTitle": {
+    "message": "距离自动跳过剩余时间"
+  },
+  "noticeCountdownRemainingTitle": {
+    "message": "当前片段剩余时间"
+  },
+  "noticeCountdownToggleTitle": {
+    "message": "点击暂停或继续自动关闭倒计时"
+  },
+  "noticeCountdownStoppedAria": {
+    "message": "倒计时已停止，点击继续"
+  },
+  "noticeCountdownPausedAria": {
+    "message": "倒计时已暂停"
+  },
+  "noticeCountdownSecondsAria": {
+    "message": "剩余 $1 秒"
+  }
+}

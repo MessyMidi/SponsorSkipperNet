@@ -70,6 +70,7 @@ export function getDefaultCategoryActions(): Record<SegmentCategory, SkipAction>
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   enabled: true,
+  uiLanguage: "auto",
   enabledSites: [],
   inferenceBackend: "auto",
   computeThrottleMode: "full",

@@ -1,4 +1,5 @@
 import { DEFAULT_SETTINGS } from "./categories";
+import { sanitizeUiLanguage } from "./i18n";
 import { sanitizeEnabledSites } from "./site-access";
 import type {
   CachedMediaResult,
@@ -32,6 +33,7 @@ export async function loadSettings(): Promise<ExtensionSettings> {
   return {
     ...DEFAULT_SETTINGS,
     ...stored,
+    uiLanguage: sanitizeUiLanguage(stored.uiLanguage ?? DEFAULT_SETTINGS.uiLanguage),
     enabledSites: sanitizeEnabledSites(stored.enabledSites ?? DEFAULT_SETTINGS.enabledSites),
     categories: {
       ...DEFAULT_SETTINGS.categories,
@@ -47,6 +49,7 @@ export async function saveSettings(
   const merged: ExtensionSettings = {
     ...current,
     ...patch,
+    uiLanguage: sanitizeUiLanguage(patch.uiLanguage ?? current.uiLanguage),
     enabledSites: sanitizeEnabledSites(patch.enabledSites ?? current.enabledSites),
     categories: {
       ...current.categories,
