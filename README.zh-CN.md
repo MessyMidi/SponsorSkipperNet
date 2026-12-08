@@ -6,6 +6,7 @@
 
 本地音频时间片段定位模型 & 浏览器插件——听声音识别并标记/跳过视频中的口播广告等片段。
 
+[![Chrome Web Store](https://img.shields.io/chrome-web-store/v/cecpbeibjcpokpganffkkjbmbbipdieg?label=Chrome%20Web%20Store&logo=googlechrome&logoColor=white&color=4285F4)](https://chromewebstore.google.com/detail/sponsorskippernet/cecpbeibjcpokpganffkkjbmbbipdieg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-0ea5e9.svg)](LICENSE)
 [![Model: v1.2 (34.7 MiB)](https://img.shields.io/badge/Model-v1.2%20(34.7%20MiB)-10b981.svg)](MODEL_CARD.md)
 
@@ -63,8 +64,17 @@
 
 ### 浏览器插件（Chrome / Edge / Brave）
 
+推荐直接从 Chrome 应用商店安装（支持 Chrome、Edge、Brave 等 Chromium 内核浏览器）：
+
+<a href="https://chromewebstore.google.com/detail/sponsorskippernet/cecpbeibjcpokpganffkkjbmbbipdieg"><img src="https://developer.chrome.com/static/docs/webstore/branding/image/iNEddTyWiMfLSwFD6qGq.png" alt="Available in the Chrome Web Store" height="58" /></a>
+
+<details>
+<summary>从 GitHub Releases 手动安装</summary>
+
 1. 从 [GitHub Releases](../../releases) 下载 `sponsorskippernet-chrome-*.zip` 并解压。
 2. 打开 `chrome://extensions`，开启**开发者模式**，点击**加载已解压的扩展程序**并选择解压目录。
+
+</details>
 
 <details>
 <summary>从源码构建</summary>

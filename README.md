@@ -6,6 +6,7 @@
 
 Local pure-audio temporal segment localization model & browser extension for marking and skipping in-video sponsor segments.
 
+[![Chrome Web Store](https://img.shields.io/chrome-web-store/v/cecpbeibjcpokpganffkkjbmbbipdieg?label=Chrome%20Web%20Store&logo=googlechrome&logoColor=white&color=4285F4)](https://chromewebstore.google.com/detail/sponsorskippernet/cecpbeibjcpokpganffkkjbmbbipdieg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-0ea5e9.svg)](LICENSE)
 [![Model: v1.2 (34.7 MiB)](https://img.shields.io/badge/Model-v1.2%20(34.7%20MiB)-10b981.svg)](MODEL_CARD.md)
 
@@ -63,8 +64,17 @@ For compliance and to respect site owners' wishes, website developers who do not
 
 ### Browser Extension (Chrome / Edge / Brave)
 
+Install directly from the Chrome Web Store (recommended — works on Chrome, Edge, Brave, and other Chromium browsers):
+
+<a href="https://chromewebstore.google.com/detail/sponsorskippernet/cecpbeibjcpokpganffkkjbmbbipdieg"><img src="https://developer.chrome.com/static/docs/webstore/branding/image/iNEddTyWiMfLSwFD6qGq.png" alt="Available in the Chrome Web Store" height="58" /></a>
+
+<details>
+<summary>Manual install from GitHub Releases</summary>
+
 1. Download `sponsorskippernet-chrome-*.zip` from [GitHub Releases](../../releases) and unzip it.
 2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder.
+
+</details>
 
 <details>
 <summary>Build from source</summary>
