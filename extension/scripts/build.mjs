@@ -195,6 +195,15 @@ function createEsbuildConfigs(target, distDir, devMode) {
       target: esbuildTarget,
       sourcemap: devMode,
       define: sharedDefine,
+    }, {
+      entryPoints: [path.join(rootDir, "src/offscreen/inference-worker.ts")],
+      outfile: path.join(distDir, "inference-worker.js"),
+      bundle: true,
+      minify: !devMode,
+      format: "esm",
+      target: esbuildTarget,
+      sourcemap: devMode,
+      define: sharedDefine,
     });
   }
 

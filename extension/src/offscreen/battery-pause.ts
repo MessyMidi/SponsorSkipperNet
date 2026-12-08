@@ -7,6 +7,7 @@ interface BatteryStatus extends EventTarget {
 let batteryStatus: Promise<BatteryStatus | null> | undefined;
 let monitoredBattery: BatteryStatus | null = null;
 let batteryWork = new AbortController();
+let workerBatteryState = false;
 let customNotifier: ((paused: boolean) => Promise<unknown>) | null = null;
 
 export function setBatteryPauseNotifier(
@@ -22,13 +23,22 @@ async function readBatteryStatus(): Promise<BatteryStatus | null> {
   return (await batteryNavigator.getBattery?.()) ?? null;
 }
 
-function updateBatteryPause(): Promise<unknown> {
-  const paused = monitoredBattery?.charging === false;
+function applyBatteryPause(paused: boolean): void {
   if (paused) {
     batteryWork.abort(new Error(BATTERY_PAUSE_MESSAGE));
   } else if (batteryWork.signal.aborted) {
     batteryWork = new AbortController();
   }
+}
+
+export function setWorkerBatteryPause(paused: boolean): void {
+  workerBatteryState = true;
+  applyBatteryPause(paused);
+}
+
+function updateBatteryPause(): Promise<unknown> {
+  const paused = monitoredBattery?.charging === false;
+  applyBatteryPause(paused);
   if (customNotifier) {
     return customNotifier(paused);
   }
@@ -55,8 +65,8 @@ export function getBatteryWorkSignal(): AbortSignal {
 
 export async function checkBatteryPause(signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
-  if (monitoredBattery) {
-    // Let chargingchange run between WASM calls without using a throttled background timer.
+  if (monitoredBattery || workerBatteryState) {
+    // Yield for battery updates between WASM calls without using a throttled background timer.
     await new Promise<void>((resolve) => {
       const { port1, port2 } = new MessageChannel();
       port1.onmessage = () => {

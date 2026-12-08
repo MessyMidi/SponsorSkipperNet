@@ -70,6 +70,21 @@ describe("the offscreen battery monitor", () => {
     expect(sendMessage).toHaveBeenLastCalledWith({ type: "BATTERY_PAUSE_CHANGED", paused: false });
   });
 
+  it("keeps work cancelled after the worker receives a pause and resume", async () => {
+    const { checkBatteryPause, getBatteryWorkSignal, setWorkerBatteryPause } = await import(
+      "../src/offscreen/battery-pause"
+    );
+    setWorkerBatteryPause(false);
+    const runningWork = getBatteryWorkSignal();
+    const checkpoint = checkBatteryPause(runningWork);
+    setWorkerBatteryPause(true);
+    setWorkerBatteryPause(false);
+
+    await expect(checkpoint).rejects.toThrow(BATTERY_PAUSE_MESSAGE);
+    await expect(checkBatteryPause(getBatteryWorkSignal())).resolves.toBeUndefined();
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
   it.each([
     {},
     { getBattery: () => Promise.reject(new Error("Battery API unavailable")) },

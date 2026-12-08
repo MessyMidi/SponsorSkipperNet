@@ -32,7 +32,7 @@ import {
   SPONSOR_V2_HZ,
   SPONSOR_V2_STEP_SEC,
 } from "../core/sponsor-decoder";
-import { base64ToFloat32Array, base64ToUint8Array, downmixToMono } from "../core/wav";
+import { base64ToFloat32Array } from "../core/wav";
 import { MODEL_CATEGORIES } from "../shared/categories";
 import type {
   ClearOffscreenVideoCacheRequest,
@@ -51,15 +51,27 @@ import type {
   InferenceBackendPreference,
 } from "../shared/types";
 import { checkBatteryPause, getBatteryWorkSignal, setBatteryPause } from "./battery-pause";
+import { decodeEncodedAudioToMono16k, resampleLinear } from "./audio";
 
-// Critical for MV3 extension contexts (no COOP/COEP SharedArrayBuffer -> single-threaded WASM)
-if (typeof chrome !== "undefined" && typeof chrome.runtime?.getURL === "function") {
-  ort.env.wasm.wasmPaths = {
-    wasm: chrome.runtime.getURL("ort/ort-wasm-simd-threaded.asyncify.wasm"),
-  };
+function assetUrl(path: string): string {
+  return typeof chrome !== "undefined" && typeof chrome.runtime?.getURL === "function"
+    ? chrome.runtime.getURL(path)
+    : new URL(path, self.location.href).href;
 }
+
+// MV3 extension contexts without cross-origin isolation use single-threaded WASM.
+ort.env.wasm.wasmPaths = {
+  mjs: assetUrl("ort/ort-wasm-simd-threaded.asyncify.mjs"),
+  wasm: assetUrl("ort/ort-wasm-simd-threaded.asyncify.wasm"),
+};
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.proxy = false;
+
+let decodeAudio = decodeEncodedAudioToMono16k;
+
+export function setInferenceAudioDecoder(decoder: typeof decodeEncodedAudioToMono16k): void {
+  decodeAudio = decoder;
+}
 
 const MODEL_CMVN_PATH = "models/sensevoice_cmvn.json";
 const MODEL_ENCODER_PATH = "models/sensevoice_encoder.onnx";
@@ -342,7 +354,7 @@ async function loadBuiltinHeadMetadata(): Promise<void> {
   builtinMetaLoaded = true;
 
   try {
-    const metaResp = await fetch(chrome.runtime.getURL(MODEL_HEAD_META_PATH));
+    const metaResp = await fetch(assetUrl(MODEL_HEAD_META_PATH));
     if (metaResp.ok) {
       const meta = (await metaResp.json()) as {
         arch?: string;
@@ -362,7 +374,7 @@ async function loadBuiltinHeadMetadata(): Promise<void> {
 
   if (cachedBuiltinHeadSize === 0) {
     try {
-      const headResp = await fetch(chrome.runtime.getURL(MODEL_HEAD_PATH), { method: "HEAD" });
+      const headResp = await fetch(assetUrl(MODEL_HEAD_PATH), { method: "HEAD" });
       if (headResp.ok) {
         const lenHeader = headResp.headers.get("content-length");
         const parsed = lenHeader ? Number.parseInt(lenHeader, 10) : 0;
@@ -395,7 +407,7 @@ async function resolveCurrentHeadInfo(): Promise<CustomHeadInfo> {
 
 async function ensureCmvnLoaded(): Promise<CmvnStats> {
   if (cmvnStats) return cmvnStats;
-  const url = chrome.runtime.getURL(MODEL_CMVN_PATH);
+  const url = assetUrl(MODEL_CMVN_PATH);
   const resp = await fetch(url);
   if (!resp.ok) {
     throw new Error(`Failed to load CMVN stats ${MODEL_CMVN_PATH} (HTTP ${resp.status})`);
@@ -422,7 +434,7 @@ async function ensureEncoderLoaded(
   encoderBackend = "unknown";
   encoderPreference = null;
 
-  const url = chrome.runtime.getURL(MODEL_ENCODER_PATH);
+  const url = assetUrl(MODEL_ENCODER_PATH);
   const probe = await fetch(url, { method: "HEAD" }).catch(() => null);
   if (!probe || !probe.ok) {
     throw new Error(
@@ -485,7 +497,7 @@ async function ensureHeadLoaded(
     nextInfo = customRecord.info;
   } else {
     await loadBuiltinHeadMetadata();
-    const url = chrome.runtime.getURL(MODEL_HEAD_PATH);
+    const url = assetUrl(MODEL_HEAD_PATH);
     const resp = await fetch(url);
     if (!resp.ok) {
       throw new Error(
@@ -527,47 +539,6 @@ async function ensureHeadLoaded(
     activeBackend = created.backend;
   }
   return headSession;
-}
-
-function resampleLinear(
-  input: Float32Array,
-  fromRate: number,
-  toRate: number
-): Float32Array {
-  if (input.length === 0 || fromRate === toRate) return input;
-  const ratio = fromRate / toRate;
-  const outLength = Math.max(1, Math.round(input.length / ratio));
-  const out = new Float32Array(outLength);
-  const maxIdx = input.length - 1;
-
-  for (let i = 0; i < outLength; i++) {
-    const srcPos = i * ratio;
-    const idx0 = Math.floor(srcPos);
-    const idx1 = idx0 < maxIdx ? idx0 + 1 : maxIdx;
-    const frac = srcPos - idx0;
-    out[i] = input[idx0] * (1.0 - frac) + input[idx1] * frac;
-  }
-  return out;
-}
-
-async function decodeEncodedAudioToMono16k(audioBase64: string): Promise<Float32Array> {
-  const bytes = base64ToUint8Array(audioBase64);
-  const arrayBuffer = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(arrayBuffer).set(bytes);
-
-  const audioCtx = new OfflineAudioContext(1, 1, FBANK_SAMPLE_RATE);
-  const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
-
-  const channels: Float32Array[] = [];
-  for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
-    channels.push(audioBuffer.getChannelData(c));
-  }
-  let mono = downmixToMono(channels);
-
-  if (audioBuffer.sampleRate !== FBANK_SAMPLE_RATE) {
-    mono = resampleLinear(mono, audioBuffer.sampleRate, FBANK_SAMPLE_RATE);
-  }
-  return mono;
 }
 
 function forwardBackwardFillRows(
@@ -884,7 +855,7 @@ async function handleEncodeAudioBatch(
         ? resampleLinear(raw, srcRate, FBANK_SAMPLE_RATE)
         : raw;
   } else if (msg.audioBase64) {
-    mono16k = await decodeEncodedAudioToMono16k(msg.audioBase64);
+    mono16k = await decodeAudio(msg.audioBase64);
   } else {
     return { ok: false, error: "ENCODE_AUDIO_BATCH requires audioBase64 or pcmFloat32Base64" };
   }
