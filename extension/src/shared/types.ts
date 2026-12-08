@@ -53,6 +53,18 @@ export interface MediaIdentity {
 
 export type InferenceBackendPreference = "auto" | "webgpu" | "wasm";
 export type ActiveInferenceBackend = "webgpu" | "wasm" | "unknown";
+export type ComputeThrottleMode = "full" | "quiet" | "eco" | "custom";
+
+export interface InferencePacingHint {
+  /** Target realtime multiplier (e.g. 5 = 5x realtime). 0 means unlimited. */
+  targetSpeed: number;
+  /** Maximum active compute duty cycle in (0, 1]. 1 means unlimited. */
+  maxDutyCycle: number;
+  /** True when playhead buffer is low (< 120s) so cooldowns stay brief for responsiveness. */
+  isCatchUp: boolean;
+  /** Request low-power WebGPU adapter (e.g. integrated GPU on dual-GPU systems). */
+  webgpuLowPower: boolean;
+}
 
 export type NoticeVisibilityMode =
   | "full"
@@ -81,6 +93,17 @@ export interface ExtensionSettings {
   /** Persisted non-default hostnames explicitly enabled by the user. */
   enabledSites: string[];
   inferenceBackend: InferenceBackendPreference;
+  computeThrottleMode: ComputeThrottleMode;
+  /** Custom mode target realtime multiplier (0 = unlimited). */
+  maxInferenceSpeed: number;
+  /** Custom mode max active compute duty cycle percent (5..100). */
+  maxDutyCyclePct: number;
+  /** Prefer low-power WebGPU adapter (iGPU on dual-GPU devices). */
+  webgpuLowPower: boolean;
+  /** Optional lookahead cap in minutes (0 = scan full video). */
+  scanLookaheadMinutes: number;
+  /** Pause background scanning while video is paused once buffered ahead. */
+  pauseScanWhenVideoPaused: boolean;
   autoAnalyzeOnOpen: boolean;
   speculativePrefetch: boolean;
   pauseOnBattery: boolean;
@@ -102,6 +125,7 @@ export type AnalysisPhase =
   | "loading_model"
   | "fetching_audio"
   | "scanning_local"
+  | "buffered"
   | "listening_live"
   | "ready"
   | "paused_on_battery"

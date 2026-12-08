@@ -8,6 +8,7 @@
  */
 
 import * as ort from "onnxruntime-web/webgpu";
+import { computeChunkCooldownMs } from "../core/compute-throttle";
 import {
   ACOUSTIC_FEAT_DIM,
   type CmvnStats,
@@ -66,7 +67,9 @@ const MAX_WINDOW_SEC = 1200;
 
 interface NavigatorWithGpu extends Navigator {
   gpu?: {
-    requestAdapter?: () => Promise<unknown | null>;
+    requestAdapter?: (options?: {
+      powerPreference?: "low-power" | "high-performance";
+    }) => Promise<unknown | null>;
   };
 }
 
@@ -104,6 +107,65 @@ let headInfo: CustomHeadInfo = {
 };
 
 let inferenceQueue: Promise<unknown> = Promise.resolve();
+const mediaCooldownAborts = new Map<string, AbortController>();
+let webGpuPowerPrefApplied = false;
+
+function getOrCreateMediaAbortController(mediaKey: string): AbortController {
+  let ctrl = mediaCooldownAborts.get(mediaKey);
+  if (!ctrl || ctrl.signal.aborted) {
+    ctrl = new AbortController();
+    mediaCooldownAborts.set(mediaKey, ctrl);
+  }
+  return ctrl;
+}
+
+function cancelMediaCooldown(mediaKey?: string): void {
+  if (mediaKey) {
+    const ctrl = mediaCooldownAborts.get(mediaKey);
+    if (ctrl) {
+      ctrl.abort();
+      mediaCooldownAborts.delete(mediaKey);
+    }
+    return;
+  }
+  for (const ctrl of mediaCooldownAborts.values()) {
+    ctrl.abort();
+  }
+  mediaCooldownAborts.clear();
+}
+
+async function sleepCooldown(
+  ms: number,
+  batterySignal: AbortSignal,
+  mediaSignal: AbortSignal
+): Promise<void> {
+  if (ms <= 0 || mediaSignal.aborted) return;
+  batterySignal.throwIfAborted();
+
+  await new Promise<void>((resolve, reject) => {
+    const onBatteryAbort = () => {
+      cleanup();
+      reject(batterySignal.reason ?? new Error("Paused on battery power"));
+    };
+    const onMediaAbort = () => {
+      cleanup();
+      resolve();
+    };
+    const timer = globalThis.setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+
+    const cleanup = () => {
+      globalThis.clearTimeout(timer);
+      batterySignal.removeEventListener("abort", onBatteryAbort);
+      mediaSignal.removeEventListener("abort", onMediaAbort);
+    };
+
+    batterySignal.addEventListener("abort", onBatteryAbort, { once: true });
+    mediaSignal.addEventListener("abort", onMediaAbort, { once: true });
+  });
+}
 
 function enqueueInference<T>(fn: () => Promise<T>): Promise<T> {
   const next = inferenceQueue.then(fn, fn);
@@ -157,16 +219,26 @@ function getOrCreateMediaCache(
   return entry;
 }
 
-async function isWebGpuAvailable(): Promise<boolean> {
+async function isWebGpuAvailable(lowPower = false): Promise<boolean> {
   try {
     const nav = navigator as NavigatorWithGpu;
     if (!nav.gpu || typeof nav.gpu.requestAdapter !== "function") {
       return false;
     }
-    const adapter = await nav.gpu.requestAdapter();
+    const adapter = await nav.gpu.requestAdapter(
+      lowPower ? { powerPreference: "low-power" } : undefined
+    );
     return adapter !== null;
   } catch {
     return false;
+  }
+}
+
+function applyWebGpuPowerPreferenceIfNeeded(lowPower: boolean): void {
+  if (webGpuPowerPrefApplied) return;
+  webGpuPowerPrefApplied = true;
+  if (lowPower && ort.env.webgpu) {
+    ort.env.webgpu.powerPreference = "low-power";
   }
 }
 
@@ -203,7 +275,8 @@ function createOrtSession(
 async function createSessionWithFallback(
   modelSource: string | Uint8Array,
   preference: InferenceBackendPreference,
-  label: string
+  label: string,
+  webgpuLowPower = false
 ): Promise<{ session: ort.InferenceSession; backend: ActiveInferenceBackend }> {
   if (preference === "wasm") {
     const session = await createOrtSession(modelSource, { executionProviders: ["wasm"] });
@@ -211,19 +284,21 @@ async function createSessionWithFallback(
   }
 
   if (preference === "webgpu") {
-    const hasGpu = await isWebGpuAvailable();
+    const hasGpu = await isWebGpuAvailable(webgpuLowPower);
     if (!hasGpu) {
       throw new Error(
         `WebGPU is unavailable for ${label}. Switch backend to Auto or WASM in Settings.`
       );
     }
+    applyWebGpuPowerPreferenceIfNeeded(webgpuLowPower);
     const session = await createOrtSession(modelSource, { executionProviders: ["webgpu"] });
     return { session, backend: "webgpu" };
   }
 
   let webgpuError: unknown = null;
-  if (await isWebGpuAvailable()) {
+  if (await isWebGpuAvailable(webgpuLowPower)) {
     try {
+      applyWebGpuPowerPreferenceIfNeeded(webgpuLowPower);
       const session = await createOrtSession(modelSource, { executionProviders: ["webgpu"] });
       return { session, backend: "webgpu" };
     } catch (err) {
@@ -324,7 +399,8 @@ async function ensureCmvnLoaded(): Promise<CmvnStats> {
 }
 
 async function ensureEncoderLoaded(
-  preference: InferenceBackendPreference
+  preference: InferenceBackendPreference,
+  webgpuLowPower = false
 ): Promise<ort.InferenceSession> {
   currentPreference = preference;
   if (encoderSession && encoderPreference === preference) {
@@ -345,7 +421,7 @@ async function ensureEncoderLoaded(
     );
   }
 
-  const created = await createSessionWithFallback(url, preference, "Audio Encoder");
+  const created = await createSessionWithFallback(url, preference, "Audio Encoder", webgpuLowPower);
   encoderSession = created.session;
   encoderBackend = created.backend;
   encoderPreference = preference;
@@ -371,7 +447,8 @@ function validateSponsorHeadSession(session: ort.InferenceSession): boolean {
 }
 
 async function ensureHeadLoaded(
-  preference: InferenceBackendPreference
+  preference: InferenceBackendPreference,
+  webgpuLowPower = false
 ): Promise<ort.InferenceSession> {
   currentPreference = preference;
   if (headSession && headPreference === preference) {
@@ -414,7 +491,12 @@ async function ensureHeadLoaded(
     };
   }
 
-  const created = await createSessionWithFallback(modelBytes, preference, "SponsorSkipperNet Head");
+  const created = await createSessionWithFallback(
+    modelBytes,
+    preference,
+    "SponsorSkipperNet Head",
+    webgpuLowPower
+  );
 
   let isV2 = false;
   try {
@@ -722,10 +804,15 @@ async function runSlidingWindowHead(
 
 async function handleEncodeAudioBatch(
   msg: EncodeAudioBatchRequest,
-  signal: AbortSignal
+  signal: AbortSignal,
+  mediaSignal: AbortSignal
 ): Promise<EncodeAudioBatchResponse> {
   await checkBatteryPause(signal);
+  if (mediaSignal.aborted) {
+    return { ok: false, error: "Cancelled for cleared media" };
+  }
   const t0 = performance.now();
+  let totalCooldownMs = 0;
 
   let mono16k: Float32Array;
   if (msg.pcmFloat32Base64) {
@@ -774,7 +861,10 @@ async function handleEncodeAudioBatch(
 
   const cmvn = await ensureCmvnLoaded();
   await checkBatteryPause(signal);
-  const session = await ensureEncoderLoaded(msg.backendPreference);
+  const session = await ensureEncoderLoaded(
+    msg.backendPreference,
+    msg.pacing?.webgpuLowPower === true
+  );
 
   const subChunks = buildOverlappingSubChunkPlan(
     mono16k.length,
@@ -793,8 +883,13 @@ async function handleEncodeAudioBatch(
   const localAcoustic = new Float32Array(localLen * ACOUSTIC_FEAT_DIM);
   const localAcCounts = new Float32Array(localLen);
 
-  for (const chunk of subChunks) {
+  for (let chunkIdx = 0; chunkIdx < subChunks.length; chunkIdx++) {
+    const chunk = subChunks[chunkIdx];
     await checkBatteryPause(signal);
+    if (mediaSignal.aborted) {
+      return { ok: false, error: "Cancelled for cleared media" };
+    }
+    const chunkT0 = performance.now();
     const subWav = mono16k.subarray(chunk.padStartSample, chunk.padEndSample);
     const fe = extractSenseVoiceFrontendWithFbank(subWav, cmvn);
     if (fe.numFrames <= 0) continue;
@@ -851,6 +946,22 @@ async function handleEncodeAudioBatch(
       safeDisposeTensor(lengthsTensor);
       safeDisposeTensor(encTensor);
     }
+
+    // Cool down between 30s encoder sub-chunks to keep GPU/PSU average power low
+    // without changing chunk sizes or model inputs.
+    if (chunkIdx < subChunks.length - 1 && msg.pacing) {
+      const chunkComputeMs = performance.now() - chunkT0;
+      const chunkKeepSec = Math.max(0, chunk.keepEndSec - chunk.keepStartSec);
+      const cooldownMs = computeChunkCooldownMs(chunkKeepSec, chunkComputeMs, msg.pacing);
+      if (cooldownMs > 0) {
+        const sleepStart = performance.now();
+        await sleepCooldown(cooldownMs, signal, mediaSignal);
+        totalCooldownMs += performance.now() - sleepStart;
+        if (mediaSignal.aborted) {
+          return { ok: false, error: "Cancelled for cleared media" };
+        }
+      }
+    }
   }
 
   for (let i = 0; i < localLen; i++) {
@@ -881,7 +992,7 @@ async function handleEncodeAudioBatch(
     filledEndSec: keepEndBin * SPONSOR_V2_STEP_SEC,
     actualDurationSec: Math.max(0, effKeepEnd - effKeepStart),
     activeBackend: encoderBackend,
-    elapsedMs: Math.round(performance.now() - t0),
+    elapsedMs: Math.max(0, Math.round(performance.now() - t0 - totalCooldownMs)),
   };
 }
 
@@ -941,7 +1052,10 @@ async function handlePredictSponsorHead(
     forwardBackwardFillRows(sliceAcoustic4Hz, maskCopy, t4, ACOUSTIC_FEAT_DIM);
   }
 
-  const session = await ensureHeadLoaded(msg.backendPreference);
+  const session = await ensureHeadLoaded(
+    msg.backendPreference,
+    msg.pacing?.webgpuLowPower === true
+  );
   const offsetSec = b0 * SPONSOR_V2_STEP_SEC;
 
   let segments;
@@ -1051,13 +1165,15 @@ async function dispatchOffscreenMessage(msg: OffscreenMessage): Promise<unknown>
       return setBatteryPause(msg.enabled);
     case "ENCODE_AUDIO_BATCH": {
       const signal = getBatteryWorkSignal();
-      return enqueueInference(() => handleEncodeAudioBatch(msg, signal));
+      const mediaCtrl = getOrCreateMediaAbortController(msg.mediaKey);
+      return enqueueInference(() => handleEncodeAudioBatch(msg, signal, mediaCtrl.signal));
     }
     case "PREDICT_SPONSOR_HEAD": {
       const signal = getBatteryWorkSignal();
       return enqueueInference(() => handlePredictSponsorHead(msg, signal));
     }
     case "CLEAR_OFFSCREEN_VIDEO_CACHE":
+      cancelMediaCooldown(msg.mediaKey);
       return enqueueInference(async () => handleClearOffscreenVideoCache(msg));
     case "GET_MODEL_INFO":
       return handleGetModelInfo();

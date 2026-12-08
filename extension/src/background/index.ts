@@ -299,10 +299,17 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === "sync" && SETTINGS_KEY in changes) {
     void syncCustomSiteScripts();
     const { oldValue, newValue } = changes[SETTINGS_KEY];
-    const wasEnabled = (oldValue as Partial<ExtensionSettings> | undefined)?.pauseOnBattery === true;
-    const isEnabled = (newValue as Partial<ExtensionSettings> | undefined)?.pauseOnBattery === true;
+    const oldSettings = oldValue as Partial<ExtensionSettings> | undefined;
+    const newSettings = newValue as Partial<ExtensionSettings> | undefined;
+    const wasEnabled = oldSettings?.pauseOnBattery === true;
+    const isEnabled = newSettings?.pauseOnBattery === true;
     if (wasEnabled !== isEnabled) {
       void syncBatteryPauseSetting();
+    }
+    const prevLowPower = oldSettings?.webgpuLowPower === true;
+    const nextLowPower = newSettings?.webgpuLowPower === true;
+    if (prevLowPower !== nextLowPower) {
+      void recycleOffscreenForPowerPreference();
     }
   }
 });
@@ -412,6 +419,21 @@ async function ensureOffscreenDocument(): Promise<void> {
   })();
 
   await creatingOffscreen;
+}
+
+async function recycleOffscreenForPowerPreference(): Promise<void> {
+  if (!(await hasOffscreenDocument())) return;
+  try {
+    if (typeof chrome.offscreen?.closeDocument === "function") {
+      await chrome.offscreen.closeDocument();
+    }
+  } catch {
+    // Ignore if already closed
+  }
+  const settings = await loadSettings();
+  if (settings.pauseOnBattery) {
+    void syncBatteryPauseSetting();
+  }
 }
 
 async function forwardToOffscreen<T>(message: RuntimeRequest): Promise<T> {

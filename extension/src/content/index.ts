@@ -19,6 +19,14 @@
  *      segment predictions, renders native progress-bar overlays, and drives `SkipController`.
  */
 
+import {
+  computeChunkCooldownMs,
+  computeContiguousLeadAhead,
+  evaluateScanHoldState,
+  resolveEffectiveBackendPreference,
+  resolvePacingHint,
+  type ScanHoldDecision,
+} from "../core/compute-throttle";
 import { formatTimeMMSS } from "../core/format";
 import { LiveAudioCaptureSession, type LivePcmWindow } from "../core/live-audio-capture";
 import {
@@ -1176,6 +1184,51 @@ function bootstrap(): void {
     return latestPlaybackTime;
   }
 
+  function getCurrentPlaybackRate(): number {
+    const rate = currentMediaEl?.playbackRate;
+    return typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? rate : 1;
+  }
+
+  function isCurrentMediaPaused(): boolean {
+    return Boolean(currentMediaEl && currentMediaEl.paused && !currentMediaEl.ended);
+  }
+
+  const scanControlWakeups = new Set<() => void>();
+  let lastSliceEncodeElapsedMs = 0;
+  let lastSliceEncodeAudioSec = 0;
+
+  function notifyScanControlChange(): void {
+    for (const fn of Array.from(scanControlWakeups)) {
+      fn();
+    }
+  }
+
+  function getEffectiveBackendPreference() {
+    return resolveEffectiveBackendPreference(currentSettings);
+  }
+
+  function getCurrentPacingHint(durationOverride?: number) {
+    const dur =
+      durationOverride && Number.isFinite(durationOverride) && durationOverride > 0
+        ? durationOverride
+        : getEffectiveDuration();
+    const { leadAheadSec } = computeContiguousLeadAhead(scannedRanges, getCurrentPlayhead(), dur);
+    return resolvePacingHint(currentSettings, getCurrentPlaybackRate(), leadAheadSec);
+  }
+
+  function formatThrottleLabel(): string {
+    switch (currentSettings.computeThrottleMode) {
+      case "quiet":
+        return "Quiet";
+      case "eco":
+        return "Eco";
+      case "custom":
+        return "Custom";
+      default:
+        return "";
+    }
+  }
+
   function computeScanProgress(duration: number): number {
     if (!Number.isFinite(duration) || duration <= 0) return 0;
     return Math.max(
@@ -1187,8 +1240,126 @@ function bootstrap(): void {
   function buildScanningMessage(duration: number): string {
     const pct = computeScanProgress(duration);
     const backend = formatBackendLabel(activeBackend);
-    const parts = [pct > 0 ? `${pct}%` : "", backend].filter(Boolean);
+    const throttle = formatThrottleLabel();
+    const parts = [pct > 0 ? `${pct}%` : "", backend, throttle].filter(Boolean);
     return parts.length > 0 ? `Scanning locally (${parts.join(" · ")})...` : "Scanning locally...";
+  }
+
+  function buildBufferedMessage(decision: ScanHoldDecision): string {
+    if (decision.reason === "video_paused") {
+      const mins = Math.max(1, Math.round(decision.leadAheadSec / 60));
+      return decision.leadAheadSec >= 60
+        ? `Paused while video is paused (${mins}m buffered)`
+        : "Paused while video is paused";
+    }
+    const mins = Math.max(1, Math.round(decision.leadAheadSec / 60));
+    const throttle = formatThrottleLabel();
+    return throttle
+      ? `Buffered ${mins}m ahead (${throttle}) · waiting for playback`
+      : `Buffered ${mins}m ahead · waiting for playback`;
+  }
+
+  function waitForScanEvent(ms: number, signal: AbortSignal): Promise<void> {
+    if (ms <= 0 || signal.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const el = currentMediaEl;
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        window.clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        scanControlWakeups.delete(finish);
+        if (el) {
+          el.removeEventListener("play", finish);
+          el.removeEventListener("seeked", finish);
+          el.removeEventListener("ratechange", finish);
+          el.removeEventListener("ended", finish);
+        }
+        resolve();
+      };
+      const timer = window.setTimeout(finish, ms);
+      signal.addEventListener("abort", finish, { once: true });
+      scanControlWakeups.add(finish);
+      if (el) {
+        el.addEventListener("play", finish, { once: true });
+        el.addEventListener("seeked", finish, { once: true });
+        el.addEventListener("ratechange", finish, { once: true });
+        el.addEventListener("ended", finish, { once: true });
+      }
+    });
+  }
+
+  async function coolDownBetweenBatches(
+    gen: number,
+    signal: AbortSignal,
+    duration: number
+  ): Promise<void> {
+    if (isStale(gen, signal) || lastSliceEncodeAudioSec <= 0) return;
+    const pacing = getCurrentPacingHint(duration);
+    // In a 60s batch (2x 30s sub-chunks), the first sub-chunk already cooled down inside offscreen.
+    // Apply pacing for the trailing sub-chunk before launching the next batch.
+    const trailingAudioSec = Math.min(30, lastSliceEncodeAudioSec);
+    const trailingComputeMs =
+      lastSliceEncodeAudioSec > 36 ? lastSliceEncodeElapsedMs * 0.5 : lastSliceEncodeElapsedMs;
+    const cooldownMs = computeChunkCooldownMs(trailingAudioSec, trailingComputeMs, pacing);
+    if (cooldownMs <= 0) return;
+    await waitForScanEvent(cooldownMs, signal);
+  }
+
+  async function flushPendingHeadPrediction(
+    gen: number,
+    signal: AbortSignal,
+    duration: number
+  ): Promise<void> {
+    if (isStale(gen, signal) || !currentMedia || !currentMediaKey || !filledMask) return;
+    const targetMediaKey = currentMediaKey;
+    const playheadIdx = Math.max(0, Math.min(filledMask.length - 1, Math.floor(getCurrentPlayhead())));
+    let island = findContiguousIslandAround(filledMask, playheadIdx, playheadIdx + 1);
+    if (island.end <= island.start) {
+      const islands = findAllContiguousIslands(filledMask);
+      if (islands.length === 0) return;
+      island = islands[islands.length - 1];
+    }
+    const liveDur = Math.max(duration, getEffectiveDuration(), island.end);
+    const islandSpan = Math.max(0, island.end - island.start);
+    const hasUnfinishedFrontier =
+      island.start > 5 || (liveDur > 0 && island.end < liveDur - 5);
+    if (hasUnfinishedFrontier && islandSpan < MIN_STREAMING_ISLAND_SEC) return;
+
+    const predResp = await sendRuntimeMessage<PredictSponsorHeadResponse>({
+      type: "PREDICT_SPONSOR_HEAD",
+      mediaKey: targetMediaKey,
+      islandStartSec: island.start,
+      islandEndSec: island.end,
+      totalDuration: liveDur,
+      sponsorThreshold: currentSettings.sponsorThreshold,
+      otherThreshold: currentSettings.otherThreshold,
+      backendPreference: getEffectiveBackendPreference(),
+      pacing: getCurrentPacingHint(liveDur),
+    });
+    if (isStale(gen, signal) || currentMediaKey !== targetMediaKey || !predResp?.ok) return;
+    if (predResp.activeBackend && predResp.activeBackend !== "unknown") {
+      activeBackend = predResp.activeBackend;
+    }
+    currentSegments = stabilizeStreamingSegments({
+      existing: currentSegments,
+      incoming: predResp.segments ?? [],
+      islandStart: island.start,
+      islandEnd: island.end,
+      totalDuration: liveDur,
+      isFinalPass: false,
+    });
+    skipController.setSegments(currentSegments, liveDur, scannedRanges);
+    await sendRuntimeMessage<SaveLocalScanResultResponse>({
+      type: "SAVE_LOCAL_SCAN_RESULT",
+      media: { ...currentMedia, duration: liveDur },
+      segments: currentSegments,
+      scannedRanges,
+      addedElapsedMs: Math.round(predResp.elapsedMs ?? 0),
+      addedAudioSec: 0,
+      isFirstScanForVideo: false,
+    });
   }
 
   function buildReadyMessage(duration: number, cachedFlag: boolean): string {
@@ -1261,6 +1432,8 @@ function bootstrap(): void {
       !isStale(params.gen, params.signal) && Boolean(currentMedia) && currentMediaKey === targetMediaKey;
     const totalDuration = Math.max(getEffectiveDuration(), params.keepStartSec + 1);
 
+    const effectiveBackendPref = getEffectiveBackendPreference();
+    const pacingHint = getCurrentPacingHint(totalDuration);
     const encPayload = {
       type: "ENCODE_AUDIO_BATCH",
       mediaKey: targetMediaKey,
@@ -1271,7 +1444,8 @@ function bootstrap(): void {
       keepStartSec: params.keepStartSec,
       keepEndSec: params.keepEndSec,
       totalDuration,
-      backendPreference: currentSettings.inferenceBackend,
+      backendPreference: effectiveBackendPref,
+      pacing: pacingHint,
     };
     let encResp = await sendRuntimeMessage<EncodeAudioBatchResponse>(encPayload);
     if (!isMediaStillCurrent()) return false;
@@ -1321,7 +1495,8 @@ function bootstrap(): void {
           totalDuration: liveDur,
           sponsorThreshold: currentSettings.sponsorThreshold,
           otherThreshold: currentSettings.otherThreshold,
-          backendPreference: currentSettings.inferenceBackend,
+          backendPreference: effectiveBackendPref,
+          pacing: pacingHint,
         });
         if (!isMediaStillCurrent()) return false;
         if (!predResp?.ok) {
@@ -1357,6 +1532,8 @@ function bootstrap(): void {
 
     const addedMs = Math.round((encResp.elapsedMs ?? 0) + predElapsed);
     const addedSec = encResp.actualDurationSec ?? Math.max(0, filledEnd - filledStart);
+    lastSliceEncodeElapsedMs = Math.max(0, Math.round(encResp.elapsedMs ?? 0));
+    lastSliceEncodeAudioSec = Math.max(0, addedSec);
 
     const saveResp = await sendRuntimeMessage<SaveLocalScanResultResponse>({
       type: "SAVE_LOCAL_SCAN_RESULT",
@@ -1432,19 +1609,50 @@ function bootstrap(): void {
     let batchesProcessed = 0;
     let batchesSincePredict = 0;
     let failedBatches = 0;
+    let wasHoldingForLookahead = false;
 
     while (remaining.size > 0) {
       if (isStale(gen, signal)) return;
       const playhead = getCurrentPlayhead();
       const nextIdx = pickNextBatchIndex(remaining, batchItems, playhead);
       if (nextIdx === null) break;
+
+      const item = batchItems[nextIdx];
+      const dur = getEffectiveDuration();
+      const holdDecision = evaluateScanHoldState({
+        playheadSec: playhead,
+        duration: dur,
+        playbackRate: getCurrentPlaybackRate(),
+        isVideoPaused: isCurrentMediaPaused(),
+        scannedRanges,
+        nextBatchStartSec: item.coreStartSec,
+        nextBatchEndSec: item.coreEndSec,
+        lookaheadMinutes: currentSettings.scanLookaheadMinutes,
+        pauseWhenVideoPaused: currentSettings.pauseScanWhenVideoPaused,
+        wasHoldingForLookahead,
+      });
+      if (holdDecision.hold) {
+        if (batchesSincePredict > 0) {
+          await flushPendingHeadPrediction(gen, signal, dur);
+          batchesSincePredict = 0;
+          if (isStale(gen, signal)) return;
+        }
+        wasHoldingForLookahead = holdDecision.reason === "lookahead";
+        reportStatus({
+          phase: "buffered",
+          progress: computeScanProgress(dur),
+          message: buildBufferedMessage(holdDecision),
+        });
+        await waitForScanEvent(1000, signal);
+        continue;
+      }
+      wasHoldingForLookahead = false;
+
       remaining.delete(nextIdx);
       batchesProcessed += 1;
       batchesSincePredict += 1;
 
-      const item = batchItems[nextIdx];
       const b = item.raw;
-      const dur = getEffectiveDuration();
       reportStatus({
         phase: "scanning_local",
         progress: computeScanProgress(dur),
@@ -1470,6 +1678,9 @@ function bootstrap(): void {
           runHeadPredict: shouldPredictNow,
         });
         if (!ok || isStale(gen, signal)) return;
+        if (remaining.size > 0) {
+          await coolDownBetweenBatches(gen, signal, dur);
+        }
       } catch (err) {
         if (err instanceof FatalInferenceError) throw err;
         if (isStale(gen, signal)) return;
@@ -1589,6 +1800,7 @@ function bootstrap(): void {
     let batchesProcessed = 0;
     let batchesSincePredict = 0;
     let retryRound = 0;
+    let wasHoldingForLookahead = false;
     const batchAttempts = new Map<number, number>();
     const deferredRetries = new Set<number>();
     const permanentlyFailed = new Set<number>();
@@ -1626,12 +1838,44 @@ function bootstrap(): void {
       const playhead = getCurrentPlayhead();
       const batchIdx = pickNextBatchIndex(remaining, batches, playhead);
       if (batchIdx === null) break;
+
+      const sl = batches[batchIdx];
+      const dur = Math.max(getEffectiveDuration(), sidxTotalDur);
+      const slStart = sl.coreStartSec ?? sl.estimatedStartSec ?? 0;
+      const slEnd = sl.coreEndSec ?? sl.estimatedEndSec ?? slStart + BATCH_DURATION_SEC;
+      const holdDecision = evaluateScanHoldState({
+        playheadSec: playhead,
+        duration: dur,
+        playbackRate: getCurrentPlaybackRate(),
+        isVideoPaused: isCurrentMediaPaused(),
+        scannedRanges,
+        nextBatchStartSec: slStart,
+        nextBatchEndSec: slEnd,
+        lookaheadMinutes: currentSettings.scanLookaheadMinutes,
+        pauseWhenVideoPaused: currentSettings.pauseScanWhenVideoPaused,
+        wasHoldingForLookahead,
+      });
+      if (holdDecision.hold) {
+        if (batchesSincePredict > 0) {
+          await flushPendingHeadPrediction(params.gen, params.signal, dur);
+          batchesSincePredict = 0;
+          if (isStale(params.gen, params.signal)) return false;
+        }
+        wasHoldingForLookahead = holdDecision.reason === "lookahead";
+        reportStatus({
+          phase: "buffered",
+          progress: computeScanProgress(dur),
+          message: buildBufferedMessage(holdDecision),
+        });
+        await waitForScanEvent(1000, params.signal);
+        continue;
+      }
+      wasHoldingForLookahead = false;
+
       remaining.delete(batchIdx);
       batchesProcessed += 1;
       batchesSincePredict += 1;
 
-      const sl = batches[batchIdx];
-      const dur = Math.max(getEffectiveDuration(), sidxTotalDur);
       reportStatus({
         phase: "scanning_local",
         progress: computeScanProgress(dur),
@@ -1722,6 +1966,9 @@ function bootstrap(): void {
           runHeadPredict: shouldPredictNow,
         });
         if (!ok || isStale(params.gen, params.signal)) return false;
+        if (remaining.size > 0 || deferredRetries.size > 0) {
+          await coolDownBetweenBatches(params.gen, params.signal, dur);
+        }
       } catch (err) {
         if (err instanceof FatalInferenceError) throw err;
         if (isStale(params.gen, params.signal)) return false;
@@ -1789,6 +2036,7 @@ function bootstrap(): void {
     let batchesProcessed = 0;
     let batchesSincePredict = 0;
     let retryRound = 0;
+    let wasHoldingForLookahead = false;
     const batchAttempts = new Map<number, number>();
     const deferredRetries = new Set<number>();
     const permanentlyFailed = new Set<number>();
@@ -1825,12 +2073,44 @@ function bootstrap(): void {
       const playhead = getCurrentPlayhead();
       const batchIdx = pickNextBatchIndex(remaining, batches, playhead);
       if (batchIdx === null) break;
+
+      const sl = batches[batchIdx];
+      const dur = Math.max(getEffectiveDuration(), cuesTotalDur);
+      const slStart = sl.coreStartSec ?? sl.estimatedStartSec ?? 0;
+      const slEnd = sl.coreEndSec ?? sl.estimatedEndSec ?? slStart + BATCH_DURATION_SEC;
+      const holdDecision = evaluateScanHoldState({
+        playheadSec: playhead,
+        duration: dur,
+        playbackRate: getCurrentPlaybackRate(),
+        isVideoPaused: isCurrentMediaPaused(),
+        scannedRanges,
+        nextBatchStartSec: slStart,
+        nextBatchEndSec: slEnd,
+        lookaheadMinutes: currentSettings.scanLookaheadMinutes,
+        pauseWhenVideoPaused: currentSettings.pauseScanWhenVideoPaused,
+        wasHoldingForLookahead,
+      });
+      if (holdDecision.hold) {
+        if (batchesSincePredict > 0) {
+          await flushPendingHeadPrediction(params.gen, params.signal, dur);
+          batchesSincePredict = 0;
+          if (isStale(params.gen, params.signal)) return false;
+        }
+        wasHoldingForLookahead = holdDecision.reason === "lookahead";
+        reportStatus({
+          phase: "buffered",
+          progress: computeScanProgress(dur),
+          message: buildBufferedMessage(holdDecision),
+        });
+        await waitForScanEvent(1000, params.signal);
+        continue;
+      }
+      wasHoldingForLookahead = false;
+
       remaining.delete(batchIdx);
       batchesProcessed += 1;
       batchesSincePredict += 1;
 
-      const sl = batches[batchIdx];
-      const dur = Math.max(getEffectiveDuration(), cuesTotalDur);
       reportStatus({
         phase: "scanning_local",
         progress: computeScanProgress(dur),
@@ -1905,6 +2185,9 @@ function bootstrap(): void {
           runHeadPredict: shouldPredictNow,
         });
         if (!ok || isStale(params.gen, params.signal)) return false;
+        if (remaining.size > 0 || deferredRetries.size > 0) {
+          await coolDownBetweenBatches(params.gen, params.signal, dur);
+        }
       } catch (err) {
         if (err instanceof FatalInferenceError) throw err;
         if (isStale(params.gen, params.signal)) return false;
@@ -3020,7 +3303,8 @@ function bootstrap(): void {
         totalDuration: duration,
         sponsorThreshold: currentSettings.sponsorThreshold,
         otherThreshold: currentSettings.otherThreshold,
-        backendPreference: currentSettings.inferenceBackend,
+        backendPreference: getEffectiveBackendPreference(),
+        pacing: getCurrentPacingHint(duration),
       });
       if (expectedGen !== generation || !predResp?.ok) continue;
       addedMs += predResp.elapsedMs ?? 0;
@@ -3663,6 +3947,7 @@ function bootstrap(): void {
             const prevOtherTh = currentSettings.otherThreshold;
             settingsLoaded = true;
             currentSettings = next;
+            notifyScanControlChange();
             const nextEffectiveEnabled = isEnabledForCurrentPage(next);
             if (!nextEffectiveEnabled || currentPhase !== "paused_on_battery") {
               skipController.setSettings(toEffectiveSettings(next));

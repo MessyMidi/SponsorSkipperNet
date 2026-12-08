@@ -4,6 +4,7 @@ import type {
   CustomHeadInfo,
   ExtensionSettings,
   InferenceBackendPreference,
+  InferencePacingHint,
   LocalUsageStats,
   MediaIdentity,
   SponsorSegment,
@@ -46,6 +47,7 @@ export interface EncodeAudioBatchRequest {
   keepEndSec: number | null;
   totalDuration: number;
   backendPreference: InferenceBackendPreference;
+  pacing?: InferencePacingHint;
 }
 
 export interface EncodeAudioBatchResponse {
@@ -69,6 +71,7 @@ export interface PredictSponsorHeadRequest {
   sponsorThreshold: number;
   otherThreshold: number;
   backendPreference: InferenceBackendPreference;
+  pacing?: InferencePacingHint;
 }
 
 export interface PredictSponsorHeadResponse {

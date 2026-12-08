@@ -40,6 +40,7 @@ import type {
   AnalysisPhase,
   AnalysisStatus,
   AudioAcquisitionMode,
+  ComputeThrottleMode,
   CustomHeadInfo,
   ExtensionSettings,
   InferenceBackendPreference,
@@ -186,6 +187,8 @@ function getPhaseDisplay(phase: AnalysisPhase): {
       return { label: "Prefetching Audio", tone: "is-loading" };
     case "scanning_local":
       return { label: "Scanning Locally", tone: "is-loading" };
+    case "buffered":
+      return { label: "Buffered Ahead", tone: "is-ready" };
     case "listening_live":
       return { label: "Live Capture", tone: "is-loading" };
     case "ready":
@@ -259,6 +262,14 @@ async function initPopup(): Promise<void> {
 
   const selectBackend = byId<HTMLSelectElement>("setting-inference-backend");
   const liveBackendStatus = byId<HTMLElement>("live-backend-status");
+  const selectComputeThrottle = byId<HTMLSelectElement>("setting-compute-throttle");
+  const computeThrottleHint = byId<HTMLElement>("compute-throttle-hint");
+  const customThrottleFields = byId<HTMLElement>("custom-throttle-fields");
+  const inputMaxInferenceSpeed = byId<HTMLInputElement>("setting-max-inference-speed");
+  const inputMaxDutyCycle = byId<HTMLInputElement>("setting-max-duty-cycle");
+  const selectScanLookahead = byId<HTMLSelectElement>("setting-scan-lookahead");
+  const inputPauseWhenVideoPaused = byId<HTMLInputElement>("setting-pause-when-video-paused");
+  const inputWebgpuLowPower = byId<HTMLInputElement>("setting-webgpu-low-power");
   const inputSponsorThreshold = byId<HTMLInputElement>("setting-sponsor-threshold");
   const sponsorThresholdVal = byId<HTMLElement>("sponsor-threshold-val");
   const thresholdPresets = Array.from(
@@ -377,10 +388,52 @@ async function initPopup(): Promise<void> {
     }
   }
 
+  function updateComputeThrottleUI(): void {
+    const mode = selectComputeThrottle.value as ComputeThrottleMode;
+    customThrottleFields.classList.toggle("hidden", mode !== "custom");
+    switch (mode) {
+      case "quiet":
+        computeThrottleHint.textContent =
+          "Paces between 30s chunks (~5× realtime, ≤20% duty) to keep GPU/PSU fans quiet with zero accuracy loss.";
+        break;
+      case "eco":
+        computeThrottleHint.textContent =
+          "Uses single-thread CPU WASM (~3× realtime, ≤25% duty) so your discrete GPU stays completely asleep.";
+        break;
+      case "custom":
+        computeThrottleHint.textContent =
+          "Set your own speed cap (0 = unlimited) and active compute duty cycle between 30s chunks.";
+        break;
+      case "full":
+      default:
+        computeThrottleHint.textContent =
+          "No pacing delay; scans the full video as fast as possible.";
+        break;
+    }
+  }
+
   function populateSettingsForm(settings: ExtensionSettings): void {
     masterEnabled.checked = settings.enabled;
     inputEnabled.checked = settings.enabled;
     selectBackend.value = settings.inferenceBackend;
+    selectComputeThrottle.value = settings.computeThrottleMode ?? DEFAULT_SETTINGS.computeThrottleMode;
+    inputMaxInferenceSpeed.value = String(
+      Math.max(0, Math.min(50, Math.round(settings.maxInferenceSpeed ?? DEFAULT_SETTINGS.maxInferenceSpeed)))
+    );
+    inputMaxDutyCycle.value = String(
+      Math.max(5, Math.min(100, Math.round(settings.maxDutyCyclePct ?? DEFAULT_SETTINGS.maxDutyCyclePct)))
+    );
+    const lookaheadVal = String(
+      Math.max(0, Math.round(settings.scanLookaheadMinutes ?? DEFAULT_SETTINGS.scanLookaheadMinutes))
+    );
+    selectScanLookahead.value = Array.from(selectScanLookahead.options).some(
+      (opt) => opt.value === lookaheadVal
+    )
+      ? lookaheadVal
+      : "0";
+    inputPauseWhenVideoPaused.checked = settings.pauseScanWhenVideoPaused === true;
+    inputWebgpuLowPower.checked = settings.webgpuLowPower === true;
+    updateComputeThrottleUI();
 
     const sponsorTh = Math.max(0.5, Math.min(0.96, settings.sponsorThreshold));
     inputSponsorThreshold.value = sponsorTh.toFixed(2);
@@ -680,9 +733,33 @@ async function initPopup(): Promise<void> {
       categories[catId] = selectEl.value as SkipAction;
     }
 
+    const rawSpeed = inputMaxInferenceSpeed.value.trim();
+    const parsedSpeed = rawSpeed === "" ? DEFAULT_SETTINGS.maxInferenceSpeed : Number(rawSpeed);
+    const maxInferenceSpeed = Number.isFinite(parsedSpeed)
+      ? Math.max(0, Math.min(50, Math.round(parsedSpeed)))
+      : DEFAULT_SETTINGS.maxInferenceSpeed;
+
+    const rawDuty = inputMaxDutyCycle.value.trim();
+    const parsedDuty = rawDuty === "" ? DEFAULT_SETTINGS.maxDutyCyclePct : Number(rawDuty);
+    const maxDutyCyclePct = Number.isFinite(parsedDuty)
+      ? Math.max(5, Math.min(100, Math.round(parsedDuty)))
+      : DEFAULT_SETTINGS.maxDutyCyclePct;
+
+    const parsedLookahead = Number(selectScanLookahead.value);
+    const scanLookaheadMinutes =
+      Number.isFinite(parsedLookahead) && parsedLookahead > 0
+        ? Math.round(parsedLookahead)
+        : 0;
+
     return {
       enabled: inputEnabled.checked,
       inferenceBackend: selectBackend.value as InferenceBackendPreference,
+      computeThrottleMode: selectComputeThrottle.value as ComputeThrottleMode,
+      maxInferenceSpeed,
+      maxDutyCyclePct,
+      webgpuLowPower: inputWebgpuLowPower.checked,
+      scanLookaheadMinutes,
+      pauseScanWhenVideoPaused: inputPauseWhenVideoPaused.checked,
       sponsorThreshold: Number(sponsorThreshold.toFixed(2)),
       otherThreshold: Number(otherThreshold.toFixed(2)),
       autoAnalyzeOnOpen: inputAutoAnalyze.checked,
@@ -1033,6 +1110,10 @@ async function initPopup(): Promise<void> {
       switchTab(btn.dataset.tab as "tab-video" | "tab-settings");
     });
   }
+
+  selectComputeThrottle.addEventListener("change", () => {
+    updateComputeThrottleUI();
+  });
 
   inputSponsorThreshold.addEventListener("input", () => {
     sponsorThresholdVal.textContent = Number(inputSponsorThreshold.value).toFixed(2);
