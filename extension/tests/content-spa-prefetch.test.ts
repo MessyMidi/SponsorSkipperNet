@@ -111,12 +111,18 @@ it("keeps valid audio candidates across SPA and in-place player swaps", async ()
   expect(fetchMedia.mock.calls[2][0]).toBe(preloadedStream);
 
   const samePageStream = "https://cdn.example.com/tracks/same-page-next-audio.m4s";
+  observeStream("https://cdn.example.com/tracks/departing-audio.m4s");
   player.dispatchEvent(new Event("emptied"));
   source = "blob:https://video.example.com/fourth";
   duration = 550;
   player.dispatchEvent(new Event("loadedmetadata"));
   observeStream(samePageStream);
-  await vi.advanceTimersByTimeAsync(1300);
+  // The queued Tier 1 upgrade must not run during the swap grace period.
+  await vi.advanceTimersByTimeAsync(650);
+  expect(fetchMedia).toHaveBeenCalledTimes(3);
+  // Repeated metadata must keep the original swap deadline.
+  player.dispatchEvent(new Event("loadedmetadata"));
+  await vi.advanceTimersByTimeAsync(650);
   expect(fetchMedia).toHaveBeenCalledTimes(4);
   expect(fetchMedia.mock.calls[3][0]).toBe(samePageStream);
 });
