@@ -66,14 +66,15 @@ it("requests permission during the click and closes the Firefox popup while the 
   expect(request).toHaveBeenCalledExactlyOnceWith({
     origins: ["http://video.example.net/*", "https://video.example.net/*"],
   });
-  expect(modal.classList.contains("hidden")).toBe(true);
   await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+  expect(modal.classList.contains("hidden")).toBe(false);
   expect(storage.saveSettings).not.toHaveBeenCalled();
 
   resolvePermission(false);
   await vi.waitFor(() => {
     expect(document.querySelector<HTMLButtonElement>("#btn-enable-site")?.disabled).toBe(false);
   });
+  expect(modal.classList.contains("hidden")).toBe(true);
   expect(storage.saveSettings).not.toHaveBeenCalled();
 });
 

@@ -754,7 +754,6 @@ async function initPopup(): Promise<void> {
   async function confirmEnableSite(hostname: string): Promise<void> {
     btnConfirmEnable.disabled = true;
     btnEnableSite.disabled = true;
-    if (isFirefoxExtension && !isStandalonePage) closeSiteConfirmModal();
     try {
       const origins = buildMatchPatternsForHostnames([hostname]);
       if (origins.length > 0 && typeof chrome.permissions?.request === "function") {
