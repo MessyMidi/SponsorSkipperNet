@@ -255,6 +255,9 @@ export class SkipController {
             if (this.dismissedUpcomingIds.has(oldSeg.id)) {
               this.dismissedUpcomingIds.add(nextSeg.id);
             }
+            if (this.upcomingDecisions.isCancelled(this.mediaKey, [oldSeg.id])) {
+              this.upcomingDecisions.set(this.mediaKey, [nextSeg.id], false);
+            }
             break;
           }
         }
@@ -264,17 +267,64 @@ export class SkipController {
       }
     }
 
+    const duration = this.getDuration();
     for (const notice of Array.from(this.notices.values())) {
-      const stillValid = notice.segments.every((noticeSeg) =>
-        this.segments.some(
-          (cur) =>
-            cur.id === noticeSeg.id ||
-            (cur.category === noticeSeg.category &&
-              Math.min(cur.end, noticeSeg.end) - Math.max(cur.start, noticeSeg.start) >= 1.0)
-        )
-      );
-      if (!stillValid) {
+      const mapped: SponsorSegment[] = [];
+      const seenMappedIds = new Set<string>();
+      let allMatched = true;
+      for (const noticeSeg of notice.segments) {
+        const match = this.findMatchingCurrentSegment(noticeSeg);
+        if (!match) {
+          allMatched = false;
+          break;
+        }
+        if (!seenMappedIds.has(match.id)) {
+          seenMappedIds.add(match.id);
+          mapped.push(match);
+        }
+      }
+      if (!allMatched || mapped.length === 0) {
         this.removeNoticeState(notice.id, false);
+        continue;
+      }
+
+      mapped.sort((a, b) => a.start - b.start);
+      const segmentsChanged =
+        mapped.length !== notice.segments.length ||
+        mapped.some((seg, idx) => {
+          const prev = notice.segments[idx];
+          return (
+            !prev ||
+            prev.id !== seg.id ||
+            prev.start !== seg.start ||
+            prev.end !== seg.end ||
+            prev.confidence !== seg.confidence
+          );
+        });
+
+      if (segmentsChanged) {
+        const minStart = Math.min(...mapped.map((s) => s.start));
+        const maxEnd = Math.max(...mapped.map((s) => s.end));
+        const updated: ManagedNoticeState =
+          notice.kind === "skipped"
+            ? {
+                ...notice,
+                segments: mapped,
+              }
+            : {
+                ...notice,
+                segments: mapped,
+                undoStartTime: minStart,
+                targetTime: clampSeekTarget(maxEnd, duration),
+                upcomingStart: notice.kind === "upcoming" ? minStart : undefined,
+                playbackEnd:
+                  notice.kind === "pending" || notice.kind === "undone" ? maxEnd : undefined,
+              };
+        if (this.isSuspended()) {
+          this.notices.set(updated.id, updated);
+        } else {
+          this.presentNotice(updated);
+        }
       }
     }
 
@@ -455,10 +505,41 @@ export class SkipController {
     return time >= minStart && time < maxEnd;
   }
 
+  private segmentsOverlapSameCategory(a: SponsorSegment, b: SponsorSegment): boolean {
+    if (a.category !== b.category) return false;
+    const inter = Math.min(a.end, b.end) - Math.max(a.start, b.start);
+    if (inter <= 0) return false;
+    if (inter >= 1.0) return true;
+    const minLen = Math.max(0.5, Math.min(a.end - a.start, b.end - b.start));
+    return inter / minLen >= 0.5;
+  }
+
+  private findMatchingCurrentSegment(target: SponsorSegment): SponsorSegment | null {
+    const exact = this.segments.find((cur) => cur.id === target.id);
+    if (exact) return exact;
+    let best: SponsorSegment | null = null;
+    let bestOverlap = 0;
+    for (const cur of this.segments) {
+      if (!this.segmentsOverlapSameCategory(cur, target)) continue;
+      const overlap = Math.min(cur.end, target.end) - Math.max(cur.start, target.start);
+      if (overlap > bestOverlap) {
+        bestOverlap = overlap;
+        best = cur;
+      }
+    }
+    return best;
+  }
+
   private findNoticeCovering(segments: SponsorSegment[]): ManagedNoticeState | undefined {
     const ids = new Set(segments.map((s) => s.id));
     for (const notice of this.notices.values()) {
-      if (notice.segments.some((s) => ids.has(s.id))) {
+      if (
+        notice.segments.some(
+          (existing) =>
+            ids.has(existing.id) ||
+            segments.some((target) => this.segmentsOverlapSameCategory(existing, target))
+        )
+      ) {
         return notice;
       }
     }

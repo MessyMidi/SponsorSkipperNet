@@ -247,4 +247,39 @@ describe("sponsor-decoder (pooling, position features, segment decoding)", () =>
     accumulateEncoderOutputToGrid(enc, 50, 2, 10.0, 10.0, 11.0, acc, cnt, 4, 0.25, 40);
     expect(Array.from(cnt)).toEqual([4, 4, 4, 5]);
   });
+
+  it("never lets boundary refinement pull adjacent split spans of the same category into overlapping segments", () => {
+    const T = 360; // 90s at 4Hz
+    const fp = new Float32Array(T * 5);
+    const bp = new Float32Array(T * 5 * 2);
+    const vp = new Float32Array([0, 0, 0, 0.95, 0]);
+
+    // Continuous intro probability across 0..84s (bins 0..335) with a split pair right at 3.5s
+    for (let t = 0; t < 336; t++) {
+      fp[t * 5 + 3] = 0.85;
+    }
+    // Strong start peak at t=0 (0.0s), plus a split end/start pair around bin 13-14 (3.25s-3.5s)
+    bp[(0 * 5 + 3) * 2 + 0] = 0.95;
+    bp[(13 * 5 + 3) * 2 + 1] = 0.72;
+    bp[(14 * 5 + 3) * 2 + 0] = 0.70;
+    bp[(335 * 5 + 3) * 2 + 1] = 0.85;
+
+    const decoded = decodeSegmentsFromProbs({
+      frameProbs: fp,
+      numSeconds: T,
+      boundaryProbs: bp,
+      videoProbs: vp,
+      stepSec: 0.25,
+      offsetSec: 0,
+      totalDuration: 90,
+      sponsorThreshold: 0.85,
+      otherThreshold: 0.65,
+    });
+
+    const intros = decoded.filter((s) => s.category === "intro");
+    expect(intros.length).toBeGreaterThanOrEqual(1);
+    for (let i = 1; i < intros.length; i++) {
+      expect(intros[i].start).toBeGreaterThanOrEqual(intros[i - 1].end);
+    }
+  });
 });

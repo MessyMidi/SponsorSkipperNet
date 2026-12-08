@@ -416,4 +416,82 @@ describe("SkipController notice lifecycle", () => {
 
     controller.destroy();
   });
+
+  it("updates an active manual intro notice in place when streaming inference refines its end time", () => {
+    const { container, video, setTime } = createPlayerFixture(960, 540);
+    const ui = new PlayerUI();
+    const controller = new SkipController(ui, makeSettings());
+
+    controller.setMedia(video, "video-streaming-intro");
+    controller.setSegments(
+      [makeSeg({ id: "intro-0-840", category: "intro", start: 0, end: 84, confidence: 0.72 })],
+      300,
+      [{ start: 0, end: 180 }]
+    );
+
+    setTime(12);
+    video.dispatchEvent(new Event("timeupdate"));
+    expect(container.querySelectorAll(".ssn-stack-card").length).toBe(1);
+    expect(container.querySelector(".ssn-detail-meta")?.textContent).toContain("00:00 - 01:24");
+
+    // Streaming final pass refines intro end from 84s to 66s (new segment ID)
+    controller.setSegments(
+      [makeSeg({ id: "intro-0-660", category: "intro", start: 0, end: 66, confidence: 0.75 })],
+      300,
+      [{ start: 0, end: 300 }]
+    );
+
+    // Must remain a single card updated in place with the refined range and skip target
+    expect(container.querySelectorAll(".ssn-stack-card").length).toBe(1);
+    expect(container.querySelector(".ssn-detail-meta")?.textContent).toContain("00:00 - 01:06");
+
+    const skipBtn = container.querySelector<HTMLButtonElement>(".ssn-notice-action");
+    skipBtn?.click();
+    expect(video.currentTime).toBe(66);
+
+    controller.destroy();
+  });
+
+  it("preserves Don't Skip decision and avoids duplicate upcoming notices when segment boundaries shift", () => {
+    const { container, video, setTime } = createPlayerFixture(960, 540);
+    const ui = new PlayerUI();
+    const controller = new SkipController(
+      ui,
+      makeSettings({ advanceSkipNotice: true, skipNoticeDurationBeforeSec: 3 })
+    );
+
+    controller.setMedia(video, "video-upcoming-refine");
+    controller.setSegments(
+      [makeSeg({ id: "sponsor-600-900", category: "sponsor", start: 60, end: 90 })],
+      300,
+      [{ start: 0, end: 200 }]
+    );
+
+    setTime(58);
+    video.dispatchEvent(new Event("timeupdate"));
+    expect(container.querySelectorAll(".ssn-stack-card").length).toBe(1);
+
+    // Streaming refinement shifts boundaries while upcoming notice is displayed
+    controller.setSegments(
+      [makeSeg({ id: "sponsor-605-880", category: "sponsor", start: 60.5, end: 88 })],
+      300,
+      [{ start: 0, end: 300 }]
+    );
+    expect(container.querySelectorAll(".ssn-stack-card").length).toBe(1);
+
+    // User clicks Don't Skip, then another boundary refinement happens before playback enters
+    container.querySelector<HTMLButtonElement>(".ssn-notice-action")?.click();
+    controller.setSegments(
+      [makeSeg({ id: "sponsor-608-875", category: "sponsor", start: 60.8, end: 87.5 })],
+      300,
+      [{ start: 0, end: 300 }]
+    );
+
+    setTime(61);
+    video.dispatchEvent(new Event("timeupdate"));
+    expect(video.currentTime).toBeCloseTo(61, 2);
+    expect(container.querySelectorAll(".ssn-stack-card").length).toBe(1);
+
+    controller.destroy();
+  });
 });

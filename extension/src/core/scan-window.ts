@@ -151,13 +151,14 @@ export function mergeDiscoveredSegments(
   existing: SponsorSegment[],
   incoming: SponsorSegment[]
 ): SponsorSegment[] {
-  if (incoming.length === 0) return [...existing].sort((a, b) => a.start - b.start);
-  const all = [...existing, ...incoming].sort((a, b) => a.start - b.start);
+  const all = [...existing, ...incoming].sort((a, b) => a.start - b.start || a.end - b.end);
+  if (all.length === 0) return [];
   const merged: SponsorSegment[] = [];
+  const lastByCategory = new Map<SponsorSegment["category"], SponsorSegment>();
 
   for (const seg of all) {
-    const prev = merged[merged.length - 1];
-    if (prev && prev.category === seg.category && seg.start <= prev.end + 2.5) {
+    const prev = lastByCategory.get(seg.category);
+    if (prev && seg.start <= prev.end + 2.5) {
       prev.end = Math.max(prev.end, seg.end);
       prev.confidence = Math.max(prev.confidence, seg.confidence);
       if (seg.reason && !prev.reason.includes(seg.reason)) {
@@ -165,7 +166,9 @@ export function mergeDiscoveredSegments(
       }
       prev.id = `${prev.category}-${Math.round(prev.start * 10)}-${Math.round(prev.end * 10)}`;
     } else {
-      merged.push({ ...seg });
+      const copy = { ...seg };
+      merged.push(copy);
+      lastByCategory.set(copy.category, copy);
     }
   }
 

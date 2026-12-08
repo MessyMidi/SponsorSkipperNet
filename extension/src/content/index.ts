@@ -739,6 +739,7 @@ function bootstrap(): void {
   let isPrefetchRunning = false;
   let isMseFlushRunning = false;
   let mseFlushPending = false;
+  let tier1UpgradePending = false;
   let fatalErrorEncountered = false;
   let latestPlaybackTime = 0;
   let mseSourceCreatedSeq = 0;
@@ -883,6 +884,8 @@ function bootstrap(): void {
     skipController.setPlaybackMonitor(null);
     isPrefetchRunning = false;
     isMseFlushRunning = false;
+    mseFlushPending = false;
+    tier1UpgradePending = false;
     isInitializingMedia = false;
     return { gen: generation, signal: activeAbortController.signal };
   }
@@ -2227,8 +2230,17 @@ function bootstrap(): void {
       isStale(gen, signal) ||
       !currentSettings.speculativePrefetch ||
       isPrefetchRunning ||
+      isMseFlushRunning ||
       fatalErrorEncountered
     ) {
+      if (
+        isMseFlushRunning &&
+        !isStale(gen, signal) &&
+        currentSettings.speculativePrefetch &&
+        !fatalErrorEncountered
+      ) {
+        tier1UpgradePending = true;
+      }
       return false;
     }
 
@@ -3076,8 +3088,18 @@ function bootstrap(): void {
       if (gen === generation) {
         isMseFlushRunning = false;
       }
-      // If more MSE fragments arrived while this flush was encoding, schedule the next pass promptly
+      // If a Tier 1 upgrade or additional MSE fragments arrived while this flush was encoding,
+      // resume cleanly now that the MSE flush lock is released.
       if (
+        tier1UpgradePending &&
+        !isStale(gen, signal) &&
+        !isPrefetchRunning &&
+        !fatalErrorEncountered &&
+        !isFullMediaCovered(scannedRanges, getEffectiveDuration())
+      ) {
+        tier1UpgradePending = false;
+        scheduleTier1Upgrade(gen, signal);
+      } else if (
         mseFlushPending &&
         !isStale(gen, signal) &&
         !isPrefetchRunning &&
@@ -3234,6 +3256,10 @@ function bootstrap(): void {
     ) {
       return;
     }
+    if (isMseFlushRunning) {
+      tier1UpgradePending = true;
+      return;
+    }
     if (isFullMediaCovered(scannedRanges, getEffectiveDuration())) {
       return;
     }
@@ -3243,6 +3269,10 @@ function bootstrap(): void {
     upgradePrefetchTimer = window.setTimeout(() => {
       upgradePrefetchTimer = null;
       if (isStale(genSnap, sigSnap) || !currentMediaEl || isPrefetchRunning || fatalErrorEncountered) {
+        return;
+      }
+      if (isMseFlushRunning) {
+        tier1UpgradePending = true;
         return;
       }
       if (isFullMediaCovered(scannedRanges, getEffectiveDuration())) return;

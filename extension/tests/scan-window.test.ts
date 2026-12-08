@@ -149,6 +149,48 @@ describe("scan-window planner", () => {
     expect(mergedSegs).toHaveLength(1);
     expect(mergedSegs[0].start).toBe(1190);
     expect(mergedSegs[0].end).toBe(1245);
+
+    // Overlapping same-category segments must still merge when another category is interleaved
+    const introLong: SponsorSegment = {
+      id: "intro-0-840",
+      category: "intro",
+      start: 0,
+      end: 84,
+      confidence: 0.72,
+      reason: "long",
+      source: "local-onnx",
+    };
+    const introShort: SponsorSegment = {
+      id: "intro-0-660",
+      category: "intro",
+      start: 0,
+      end: 66,
+      confidence: 0.75,
+      reason: "short",
+      source: "local-onnx",
+    };
+    const interleavedSponsor: SponsorSegment = {
+      id: "sponsor-0-300",
+      category: "sponsor",
+      start: 0,
+      end: 30,
+      confidence: 0.9,
+      reason: "ad",
+      source: "local-onnx",
+    };
+    const mergedInterleaved = mergeDiscoveredSegments(
+      [introLong, interleavedSponsor],
+      [introShort]
+    );
+    const mergedIntros = mergedInterleaved.filter((s) => s.category === "intro");
+    expect(mergedIntros).toHaveLength(1);
+    expect(mergedIntros[0].start).toBe(0);
+    expect(mergedIntros[0].end).toBe(84);
+    expect(mergedInterleaved.filter((s) => s.category === "sponsor")).toHaveLength(1);
+
+    // Also deduplicates existing array even when incoming is empty
+    const dedupOnlyExisting = mergeDiscoveredSegments([introLong, interleavedSponsor, introShort], []);
+    expect(dedupOnlyExisting.filter((s) => s.category === "intro")).toHaveLength(1);
   });
 
   it("stabilizes streaming segments: holds frontier-cut ads, prevents settled jitter, and commits final pass", () => {

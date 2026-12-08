@@ -413,7 +413,10 @@ def decode_segments_np(
                     continue
             merged_spans.append([s, e])
 
-        for s, e in merged_spans:
+        prev_cat_end: float | None = None
+        for span_idx, (s, e) in enumerate(merged_spans):
+            prev_span_end = merged_spans[span_idx - 1][1] if span_idx > 0 else -1
+            next_span_start = merged_spans[span_idx + 1][0] if span_idx + 1 < len(merged_spans) else t_len
             raw_start = offset_sec + float(s) * step_sec
             raw_end = offset_sec + float(e + 1) * step_sec
             t_b_start = t_b_end = None
@@ -421,7 +424,7 @@ def decode_segments_np(
 
             if b_start_col is not None and b_end_col is not None:
                 min_guard = max(1, int(round(2.0 / step_sec)))
-                w_s0 = max(0, s - int(round(4.0 / step_sec)))
+                w_s0 = max(prev_span_end + 1, max(0, s - int(round(4.0 / step_sec))))
                 w_s1 = min(t_len, min(e - min_guard + 1, s + int(round((10.0 if is_high_res else 6.0) / step_sec)) + 1))
                 if w_s1 > w_s0:
                     peak_s = w_s0 + int(np.argmax(b_start_col[w_s0:w_s1]))
@@ -430,7 +433,7 @@ def decode_segments_np(
                         t_b_start = _centroid_peak_time(b_start_col, peak_s, step_sec, offset_sec)
 
                 w_e0 = max(0, max(s + min_guard, e - int(round((8.0 if is_high_res else 5.0) / step_sec))))
-                w_e1 = min(t_len, e + int(round(5.0 / step_sec)) + 1)
+                w_e1 = min(next_span_start, min(t_len, e + int(round(5.0 / step_sec)) + 1))
                 if w_e1 > w_e0:
                     peak_e = w_e0 + int(np.argmax(b_end_col[w_e0:w_e1]))
                     peak_e_val = float(b_end_col[peak_e])
@@ -470,6 +473,8 @@ def decode_segments_np(
                 end_sec = raw_end
 
             start_sec = max(win_start_sec, min(start_sec, win_end_sec))
+            if prev_cat_end is not None and start_sec < prev_cat_end:
+                start_sec = prev_cat_end
             end_sec = max(start_sec, min(end_sec, win_end_sec))
             if end_sec - start_sec < min_dur:
                 continue
@@ -480,14 +485,16 @@ def decode_segments_np(
             if video_probs is not None:
                 conf = float(0.75 * conf + 0.25 * float(video_probs[c_idx]))
 
+            rounded_end = round(end_sec, 2)
             results.append(
                 {
                     "category": cat,
                     "start": round(start_sec, 2),
-                    "end": round(end_sec, 2),
+                    "end": rounded_end,
                     "confidence": round(conf, 4),
                 }
             )
+            prev_cat_end = rounded_end
 
     results.sort(key=lambda x: (x["start"], x["end"]))
     return results

@@ -552,7 +552,12 @@ export function decodeSegmentsFromProbs(
       mergedSpans.push([s, e]);
     }
 
-    for (const [s, e] of mergedSpans) {
+    let prevCatResult: SponsorSegment | null = null;
+    for (let spanIdx = 0; spanIdx < mergedSpans.length; spanIdx++) {
+      const [s, e] = mergedSpans[spanIdx];
+      const prevSpanEnd = spanIdx > 0 ? mergedSpans[spanIdx - 1][1] : -1;
+      const nextSpanStart =
+        spanIdx + 1 < mergedSpans.length ? mergedSpans[spanIdx + 1][0] : tLen;
       const rawStart = offsetSec + s * stepSec;
       const rawEnd = offsetSec + (e + 1) * stepSec;
 
@@ -565,7 +570,7 @@ export function decodeSegmentsFromProbs(
         const sBack = Math.round(4.0 / stepSec);
         const sFwd = Math.round((isHighRes ? 10.0 : 6.0) / stepSec);
         const minGuard = Math.max(1, Math.round(2.0 / stepSec));
-        const wS0 = Math.max(0, s - sBack);
+        const wS0 = Math.max(prevSpanEnd + 1, Math.max(0, s - sBack));
         const wS1 = Math.min(tLen, Math.min(e - minGuard + 1, s + sFwd + 1));
         if (wS1 > wS0) {
           let peakS = wS0;
@@ -584,7 +589,7 @@ export function decodeSegmentsFromProbs(
         const eBack = Math.round((isHighRes ? 8.0 : 5.0) / stepSec);
         const eFwd = Math.round(5.0 / stepSec);
         const wE0 = Math.max(0, Math.max(s + minGuard, e - eBack));
-        const wE1 = Math.min(tLen, e + eFwd + 1);
+        const wE1 = Math.min(nextSpanStart, Math.min(tLen, e + eFwd + 1));
         if (wE1 > wE0) {
           let peakE = wE0;
           peakEVal = bEndCol[wE0];
@@ -673,6 +678,9 @@ export function decodeSegmentsFromProbs(
       }
 
       startSec = clampRange(startSec, winStartSec, winEndSec);
+      if (prevCatResult !== null && startSec < prevCatResult.end) {
+        startSec = prevCatResult.end;
+      }
       endSec = clampRange(endSec, startSec, winEndSec);
       if (totalDuration > 0 && endSec > totalDuration) {
         endSec = totalDuration;
@@ -700,7 +708,7 @@ export function decodeSegmentsFromProbs(
       const roundedEnd = Math.round(endSec * 100) / 100;
       const roundedConf = Math.round(conf * 10000) / 10000;
 
-      results.push({
+      const emitted: SponsorSegment = {
         id: `${cat}-${Math.round(roundedStart * 10)}-${Math.round(roundedEnd * 10)}`,
         category: cat,
         start: roundedStart,
@@ -708,7 +716,9 @@ export function decodeSegmentsFromProbs(
         confidence: roundedConf,
         reason: `Local AI confidence ${Math.round(roundedConf * 100)}%`,
         source: "local-onnx",
-      });
+      };
+      results.push(emitted);
+      prevCatResult = emitted;
     }
   }
 
