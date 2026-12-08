@@ -944,7 +944,17 @@ function bootstrap(): void {
     }
   }
 
+  function isMediaTransitionPending(): boolean {
+    return (
+      urlChangeDebouncer.hasPending() ||
+      isInitializingMedia ||
+      mediaSwapBaseline !== null ||
+      inPlaceSwapTimer !== null
+    );
+  }
+
   function scheduleInPlaceMediaCheck(): void {
+    // Keep the first snapshot and deadline if another player event reports the same swap.
     if (inPlaceSwapTimer !== null) return;
 
     const snapshot = mediaSwapBaseline ?? captureCurrentNavSnapshot();
@@ -3290,6 +3300,7 @@ function bootstrap(): void {
       !currentMedia ||
       fatalErrorEncountered ||
       isStale(genSnap, sigSnap) ||
+      isMediaTransitionPending() ||
       gapRetryTimer !== null ||
       tier1GapRetries >= MAX_TIER1_GAP_RETRIES
     ) {
@@ -3312,6 +3323,7 @@ function bootstrap(): void {
       gapRetryTimer = null;
       if (
         isStale(genSnap, sigSnap) ||
+        isMediaTransitionPending() ||
         !currentMediaEl ||
         isPrefetchRunning ||
         fatalErrorEncountered ||
@@ -3330,6 +3342,8 @@ function bootstrap(): void {
    */
   function scheduleTier1Upgrade(genSnap: number, sigSnap: AbortSignal): void {
     if (
+      isStale(genSnap, sigSnap) ||
+      isMediaTransitionPending() ||
       !isEnabledForCurrentPage(currentSettings) ||
       !currentSettings.speculativePrefetch ||
       !currentMediaEl ||
@@ -3351,7 +3365,13 @@ function bootstrap(): void {
     clearUpgradePrefetchTimer();
     upgradePrefetchTimer = window.setTimeout(() => {
       upgradePrefetchTimer = null;
-      if (isStale(genSnap, sigSnap) || !currentMediaEl || isPrefetchRunning || fatalErrorEncountered) {
+      if (
+        isStale(genSnap, sigSnap) ||
+        isMediaTransitionPending() ||
+        !currentMediaEl ||
+        isPrefetchRunning ||
+        fatalErrorEncountered
+      ) {
         return;
       }
       if (isMseFlushRunning) {
@@ -3951,10 +3971,8 @@ function bootstrap(): void {
       });
       notifyStreamArrival();
 
-      // Never launch a concurrent Tier-1 upgrade against the departing video while a URL
-      // transition is debouncing, `<video>` has already emptied, or `analyzeCurrentMedia` is
-      // still initializing the next media session.
-      if (urlChangeDebouncer.hasPending() || isInitializingMedia || mediaSwapBaseline !== null || inPlaceSwapTimer !== null) {
+      // Keep newly observed tracks available to the next scan without upgrading the departing video.
+      if (isMediaTransitionPending()) {
         return;
       }
 
@@ -4000,7 +4018,7 @@ function bootstrap(): void {
       if (res.hasInit || res.addedFragments > 0) {
         notifyStreamArrival();
       }
-      if (urlChangeDebouncer.hasPending() || isInitializingMedia || mediaSwapBaseline !== null || inPlaceSwapTimer !== null) {
+      if (isMediaTransitionPending()) {
         return;
       }
       if (
