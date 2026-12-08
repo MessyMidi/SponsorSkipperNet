@@ -1,5 +1,5 @@
 import { setWorkerBatteryPause } from "./battery-pause";
-import { dispatchInferenceMessage, setInferenceAudioDecoder } from "./engine";
+import { dispatchInferenceMessage, resetInferenceForPowerPreference, setInferenceAudioDecoder } from "./engine";
 import type { DecodeResult, WorkerInput, WorkerOutput } from "./worker-messages";
 
 const scope = self as unknown as Pick<Worker, "addEventListener" | "postMessage">;
@@ -25,8 +25,11 @@ scope.addEventListener("message", ({ data }: MessageEvent<WorkerInput>) => {
     return;
   }
 
-  const { id, message } = data;
-  dispatchInferenceMessage(message)
+  const { id } = data;
+  const operation = data.kind === "reset"
+    ? resetInferenceForPowerPreference()
+    : dispatchInferenceMessage(data.message);
+  operation
     .then((value) => scope.postMessage({ kind: "result", id, value } satisfies WorkerOutput))
     .catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);

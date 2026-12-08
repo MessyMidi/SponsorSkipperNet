@@ -2,7 +2,8 @@ import type { OffscreenMessage } from "./engine";
 
 export type WorkerInput =
   | { kind: "run"; id: number; message: OffscreenMessage }
-  | { kind: "battery"; paused: boolean };
+  | { kind: "battery"; paused: boolean }
+  | { kind: "reset"; id: number };
 
 export type WorkerOutput =
   | ({ kind: "result"; id: number } & ({ value: unknown } | { error: string }))
