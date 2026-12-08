@@ -7,6 +7,10 @@
  */
 
 export const DEFAULT_ENABLED_ROOT_DOMAINS = ["youtube.com"] as const;
+export const DEFAULT_SITE_HOST_PERMISSIONS = [
+  "*://*.youtube.com/*",
+  "*://*.googlevideo.com/*",
+] as const;
 
 export function normalizeHostname(raw: string | null | undefined): string {
   if (typeof raw !== "string") return "";

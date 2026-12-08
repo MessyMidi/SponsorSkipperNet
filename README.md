@@ -62,17 +62,23 @@ For compliance and to respect site owners' wishes, website developers who do not
 
 ## Quick Start
 
-### Browser Extension (Chrome / Edge / Brave)
+### Browser Extension (Chrome / Edge / Brave / Firefox)
 
 Install directly from the Chrome Web Store (recommended — works on Chrome, Edge, Brave, and other Chromium browsers):
 
 <a href="https://chromewebstore.google.com/detail/sponsorskippernet/cecpbeibjcpokpganffkkjbmbbipdieg"><img src="https://developer.chrome.com/static/docs/webstore/branding/image/iNEddTyWiMfLSwFD6qGq.png" alt="Available in the Chrome Web Store" height="58" /></a>
 
 <details>
-<summary>Manual install from GitHub Releases</summary>
+<summary>Manual install from GitHub Releases (Chrome / Firefox)</summary>
 
+**Chrome / Edge / Brave**
 1. Download `sponsorskippernet-chrome-*.zip` from [GitHub Releases](../../releases) and unzip it.
 2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder.
+
+**Firefox (128+)**
+1. Download `sponsorskippernet-firefox-*.xpi` from [GitHub Releases](../../releases).
+2. Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select the `.xpi` file (or install directly in Firefox Developer Edition / Nightly with `xpinstall.signatures.required = false`).
+3. On YouTube, open the extension popup once and click **Grant access on youtube.com** (Firefox MV3 requires explicit host-permission approval).
 
 </details>
 
@@ -82,10 +88,13 @@ Install directly from the Chrome Web Store (recommended — works on Chrome, Edg
 ```bash
 node scripts/sync-weights.mjs
 cd extension
-pnpm install && pnpm build
+pnpm install
+pnpm build          # Chrome  -> extension/dist
+pnpm build:firefox  # Firefox -> extension/dist-firefox
+pnpm package:firefox # Firefox XPI -> release-artifacts/sponsorskippernet-firefox-*.xpi
 ```
 
-Load `extension/dist` in `chrome://extensions`.
+Load `extension/dist` in `chrome://extensions`, or `extension/dist-firefox/manifest.json` in `about:debugging#/runtime/this-firefox`.
 
 </details>
 

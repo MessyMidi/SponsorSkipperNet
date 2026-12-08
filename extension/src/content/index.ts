@@ -177,6 +177,51 @@ function isFatalModelErrorMessage(msg: string): boolean {
   );
 }
 
+function isArrayBufferLike(value: unknown): value is ArrayBuffer {
+  if (value instanceof ArrayBuffer) return true;
+  if (!value || typeof value !== "object") return false;
+  return (
+    Object.prototype.toString.call(value) === "[object ArrayBuffer]" &&
+    typeof (value as { byteLength?: unknown }).byteLength === "number"
+  );
+}
+
+/**
+ * Ensure binary bytes coming from MAIN-world `postMessage` or Firefox's
+ * page-context `content.fetch` are backed by a content-script-realm ArrayBuffer.
+ * Without this, Firefox's Xray security wrapper throws
+ * `Permission denied to access property "constructor"` on `.slice()` / `DataView`.
+ */
+function toLocalUint8Array(src: ArrayBuffer | Uint8Array): Uint8Array {
+  if (src instanceof ArrayBuffer) {
+    return new Uint8Array(src);
+  }
+  if (src instanceof Uint8Array && src.buffer instanceof ArrayBuffer) {
+    return src;
+  }
+  if (isArrayBufferLike(src)) {
+    const view = new Uint8Array(src);
+    const local = new Uint8Array(view.byteLength);
+    local.set(view);
+    return local;
+  }
+  const local = new Uint8Array(src.byteLength);
+  local.set(src);
+  return local;
+}
+
+const NON_MEDIA_CONTENT_TYPE_REGEX =
+  /^(?:image\/|text\/|font\/)|(?:svg|html|xhtml|xml|json|javascript|ecmascript|css)/i;
+
+function isNonMediaContentType(contentType: string | null | undefined): boolean {
+  if (!contentType) return false;
+  const ct = contentType.trim().toLowerCase();
+  if (!ct || ct.startsWith("audio/") || ct.startsWith("video/") || ct === "application/octet-stream") {
+    return false;
+  }
+  return NON_MEDIA_CONTENT_TYPE_REGEX.test(ct);
+}
+
 function sendRuntimeMessage<T>(payload: unknown): Promise<T | null> {
   return new Promise((resolve) => {
     try {
@@ -236,10 +281,11 @@ async function readResponseBytesCapped(
     if (buf.byteLength === 0 || buf.byteLength > maxBytes) {
       return { bytes: null, videoOnly: false };
     }
-    if (abortIfVideoOnly && isContainerVideoOnly(buf)) {
+    const localBytes = toLocalUint8Array(buf);
+    if (abortIfVideoOnly && isContainerVideoOnly(localBytes.buffer as ArrayBuffer)) {
       return { bytes: null, videoOnly: true };
     }
-    return { bytes: new Uint8Array(buf), videoOnly: false };
+    return { bytes: localBytes, videoOnly: false };
   }
   const reader = resp.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -255,7 +301,7 @@ async function readResponseBytesCapped(
         await reader.cancel().catch(() => undefined);
         return { bytes: null, videoOnly: false };
       }
-      chunks.push(value);
+      chunks.push(toLocalUint8Array(value));
 
       // Early ISO BMFF / WebM video-only abort: inspect after first >= 16 KB so we never
       // waste bandwidth downloading a video-only track on a full GET.
@@ -283,7 +329,7 @@ async function readResponseBytesCapped(
     throw err;
   }
   if (total === 0) return { bytes: null, videoOnly: false };
-  if (chunks.length === 1) return { bytes: chunks[0], videoOnly: false };
+  if (chunks.length === 1) return { bytes: toLocalUint8Array(chunks[0]), videoOnly: false };
   const merged = new Uint8Array(total);
   let pos = 0;
   for (const c of chunks) {
@@ -379,6 +425,22 @@ async function fetchMediaBytes(
             contentRange,
             contentLength,
             error: `HTTP ${resp.status}`,
+          },
+        };
+      }
+
+      if (isNonMediaContentType(contentType)) {
+        return {
+          networkError: false,
+          timedOut: false,
+          result: {
+            ok: false,
+            status: resp.status,
+            usedQueryRange,
+            contentType,
+            contentRange,
+            contentLength,
+            error: `Non-media content-type (${contentType})`,
           },
         };
       }
@@ -516,6 +578,17 @@ async function fetchMediaBytes(
     maxBytes,
   });
   if (bgResp?.ok && bgResp.dataBase64) {
+    if (isNonMediaContentType(bgResp.contentType)) {
+      return {
+        ok: false,
+        status: bgResp.status,
+        usedQueryRange: bgUsedQueryRange,
+        contentType: bgResp.contentType ?? "",
+        contentRange: bgResp.contentRange ?? "",
+        contentLength: 0,
+        error: `Non-media content-type (${bgResp.contentType})`,
+      };
+    }
     const bytes = base64ToUint8Array(bgResp.dataBase64);
     return {
       ok: true,
@@ -3907,7 +3980,7 @@ function bootstrap(): void {
       }
     } else if (
       data.kind === "MSE_AUDIO_CHUNK" &&
-      data.buffer instanceof ArrayBuffer &&
+      isArrayBufferLike(data.buffer) &&
       typeof data.sourceBufferId === "number"
     ) {
       if (settingsLoaded && !isEnabledForCurrentPage(currentSettings)) {
@@ -3922,7 +3995,7 @@ function bootstrap(): void {
       const res = sniffer.recordMseChunk(
         data.sourceBufferId,
         String(data.mimeType ?? "audio/mp4"),
-        new Uint8Array(data.buffer)
+        toLocalUint8Array(data.buffer)
       );
       if (res.hasInit || res.addedFragments > 0) {
         notifyStreamArrival();

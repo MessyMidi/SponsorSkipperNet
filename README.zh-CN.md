@@ -62,17 +62,23 @@
 
 ## 快速开始
 
-### 浏览器插件（Chrome / Edge / Brave）
+### 浏览器插件（Chrome / Edge / Brave / Firefox）
 
 推荐直接从 Chrome 应用商店安装（支持 Chrome、Edge、Brave 等 Chromium 内核浏览器）：
 
 <a href="https://chromewebstore.google.com/detail/sponsorskippernet/cecpbeibjcpokpganffkkjbmbbipdieg"><img src="https://developer.chrome.com/static/docs/webstore/branding/image/iNEddTyWiMfLSwFD6qGq.png" alt="Available in the Chrome Web Store" height="58" /></a>
 
 <details>
-<summary>从 GitHub Releases 手动安装</summary>
+<summary>从 GitHub Releases 手动安装（Chrome / Firefox）</summary>
 
+**Chrome / Edge / Brave**
 1. 从 [GitHub Releases](../../releases) 下载 `sponsorskippernet-chrome-*.zip` 并解压。
 2. 打开 `chrome://extensions`，开启**开发者模式**，点击**加载已解压的扩展程序**并选择解压目录。
+
+**Firefox（128+）**
+1. 从 [GitHub Releases](../../releases) 下载 `sponsorskippernet-firefox-*.xpi`。
+2. 打开 `about:debugging#/runtime/this-firefox`，点击**临时载入附加组件**并选择 `.xpi` 文件（或在 Firefox Developer Edition / Nightly 关闭签名校验后直接安装）。
+3. 打开 YouTube 后点击扩展图标，按提示点击**授予 youtube.com 访问权限**（Firefox MV3 默认要求用户手动授予站点权限）。
 
 </details>
 
@@ -81,10 +87,13 @@
 
 ```bash
 node scripts/sync-weights.mjs
-cd extension && pnpm install && pnpm build
+cd extension && pnpm install
+pnpm build           # Chrome  -> extension/dist
+pnpm build:firefox   # Firefox -> extension/dist-firefox
+pnpm package:firefox # Firefox XPI -> release-artifacts/sponsorskippernet-firefox-*.xpi
 ```
 
-在 `chrome://extensions` 中加载 `extension/dist` 即可。
+在 `chrome://extensions` 中加载 `extension/dist`，或在 `about:debugging#/runtime/this-firefox` 中加载 `extension/dist-firefox/manifest.json` 即可。
 
 </details>
 

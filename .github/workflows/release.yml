@@ -61,32 +61,25 @@ jobs:
             echo "No .onnx binaries checked into weights/; packaging extension with metadata only."
           fi
 
-      - name: Install, test & build production Chromium MV3 extension
+      - name: Install, test & build production Chrome & Firefox MV3 extensions
         working-directory: extension
         run: |
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm test
-          pnpm build
+          pnpm build:all
 
-      - name: Package release archives & verify < 60 MB extension budget
+      - name: Package Chrome (.zip) & Firefox (.xpi) release archives (< 60 MB budget)
         run: |
           mkdir -p release-assets
           VERSION="${{ steps.ver.outputs.version }}"
 
-          # 1. Production Chromium MV3 Extension ZIP (strictly no sourcemaps & < 60 MB)
-          if find extension/dist -name "*.map" | grep -q .; then
-            echo "ERROR: Sourcemap files found in extension/dist" >&2
+          # 1. Production Chrome (.zip) & Firefox (.xpi) MV3 extension packages (no sourcemaps & < 60 MB each)
+          if find extension/dist extension/dist-firefox -name "*.map" | grep -q .; then
+            echo "ERROR: Sourcemap files found in extension dist directories" >&2
             exit 1
           fi
-          (cd extension/dist && zip -9 -r "../../release-assets/sponsorskippernet-chrome-${VERSION}.zip" .)
-
-          ZIP_BYTES=$(stat -c%s "release-assets/sponsorskippernet-chrome-${VERSION}.zip")
-          echo "Extension ZIP size: ${ZIP_BYTES} bytes ($((ZIP_BYTES / 1024 / 1024)) MB)"
-          if [ "${ZIP_BYTES}" -gt 62914560 ]; then
-            echo "ERROR: Extension ZIP exceeds 60 MB release limit (${ZIP_BYTES} bytes)" >&2
-            exit 1
-          fi
+          pnpm --dir extension package:all --skip-build --out-dir="$(pwd)/release-assets" --version="${VERSION}"
 
           # 2. Standalone ONNX Model Bundle Archive
           (cd weights && tar -czf "../release-assets/sponsorskippernet-models-${VERSION}.tar.gz" .)
@@ -105,7 +98,7 @@ jobs:
           body: |
             ## SponsorSkipperNet `${{ steps.ver.outputs.tag }}`
 
-            Local, audio-only sponsor segment detection for Chromium browsers and CLI.
+            Local, audio-only sponsor segment detection for Chrome, Firefox, and CLI.
 
             ### Highlights
             - **Model `v1.2` (`34.66 MiB`)**: Stage-2 bit-exact Mixed-QAT distilled 14-layer audio encoder (`28.85 MiB` mixed Q4/Q8 `MatMulNBits` — 22.8k steps over 40k videos, `67.3%` non-blank CTC lexical match, `1.0000` real-audio quantization parity) + `SponsorSkipperNet v1.2` head (`5.76 MiB` Q4, 5-layer SwiGLU RoPE Conformer + 10-ch symmetric/local-contrast cues, Stage-1 + bit-exact Q4-QAT 50/50 hybrid soup, `T=1.8`). Complete extension archive remains **~38 MiB**.
@@ -115,10 +108,12 @@ jobs:
 
             ### Release Assets
             - `sponsorskippernet-chrome-${{ steps.ver.outputs.version }}.zip` — Load unpacked in `chrome://extensions` (Developer mode).
+            - `sponsorskippernet-firefox-${{ steps.ver.outputs.version }}.xpi` — Firefox 128+ MV3 package (load temporarily in `about:debugging` or install unsigned in Firefox Developer Edition / Nightly).
             - `sponsorskippernet-models-${{ steps.ver.outputs.version }}.tar.gz` / `.zip` — Standalone `v1.2` ONNX weights for `inference/predict.py`.
             - `SHA256SUMS.txt` — SHA-256 checksums.
           files: |
             release-assets/sponsorskippernet-chrome-*.zip
+            release-assets/sponsorskippernet-firefox-*.xpi
             release-assets/sponsorskippernet-models-*.tar.gz
             release-assets/sponsorskippernet-models-*.zip
             release-assets/SHA256SUMS.txt

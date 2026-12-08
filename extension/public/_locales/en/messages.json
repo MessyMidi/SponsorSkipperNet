@@ -26,8 +26,14 @@
   "siteDisabledBySiteBadge": {
     "message": "Disabled by site"
   },
+  "sitePermissionNeededBadge": {
+    "message": "Permission required"
+  },
   "siteDisabledDefaultDesc": {
     "message": "SponsorSkipperNet is enabled by default only on $1. Other websites are disabled until you opt in."
+  },
+  "sitePermissionNeededDesc": {
+    "message": "Your browser requires site access permission before SponsorSkipperNet can scan videos on $1."
   },
   "siteDisabledBySiteDesc": {
     "message": "$1 has disabled SponsorSkipperNet on this page."
@@ -37,6 +43,9 @@
   },
   "siteEnableHostBtn": {
     "message": "Enable on $1"
+  },
+  "siteGrantPermissionBtn": {
+    "message": "Grant access on $1"
   },
   "siteDisabledBySiteBtn": {
     "message": "Disabled by site"

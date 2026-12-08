@@ -25,6 +25,8 @@ const AUDIO_URL_HINT_REGEX =
 const ENCAPSULATED_STREAM_REGEX = /[?&](?:sabr|ump)=(?:1|true)(?:&|$)/i;
 const NON_MEDIA_PATH_REGEX =
   /\/(?:log|logs|beacon|analytics|telemetry|metrics|report|pixel|collect|events?)(?:\/|$)/i;
+const NON_MEDIA_EXT_REGEX =
+  /\.(?:svg|png|jpe?g|gif|webp|avif|ico|bmp|css|js|mjs|cjs|map|html?|xhtml|xml|json|txt|woff2?|ttf|otf|eot|vtt|srt|ass|wasm|pdf)$/i;
 
 const MAX_MSE_CHUNK_BYTES = 4 * 1024 * 1024; // Safety cap per appended chunk
 
@@ -61,7 +63,8 @@ function isLikelyMediaNetworkRequest(
     !url ||
     url.startsWith("data:") ||
     url.startsWith("blob:") ||
-    url.startsWith("chrome-extension:")
+    url.startsWith("chrome-extension:") ||
+    url.startsWith("moz-extension:")
   ) {
     return false;
   }
@@ -90,7 +93,7 @@ function isLikelyMediaNetworkRequest(
   }
   try {
     const pathname = new URL(url, window.location.href).pathname;
-    if (NON_MEDIA_PATH_REGEX.test(pathname)) return false;
+    if (NON_MEDIA_PATH_REGEX.test(pathname) || NON_MEDIA_EXT_REGEX.test(pathname)) return false;
   } catch {
     // Ignore malformed URLs
   }

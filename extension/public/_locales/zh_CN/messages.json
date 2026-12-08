@@ -26,8 +26,14 @@
   "siteDisabledBySiteBadge": {
     "message": "已被网站禁用"
   },
+  "sitePermissionNeededBadge": {
+    "message": "需要授予权限"
+  },
   "siteDisabledDefaultDesc": {
     "message": "SponsorSkipperNet 默认仅在 $1 启用，其他网站需你手动开启后才会运行。"
+  },
+  "sitePermissionNeededDesc": {
+    "message": "浏览器要求先授予访问权限，SponsorSkipperNet 才能在 $1 上扫描视频。"
   },
   "siteDisabledBySiteDesc": {
     "message": "$1 已禁止在本页面启用 SponsorSkipperNet。"
@@ -37,6 +43,9 @@
   },
   "siteEnableHostBtn": {
     "message": "在 $1 上启用"
+  },
+  "siteGrantPermissionBtn": {
+    "message": "授予 $1 访问权限"
   },
   "siteDisabledBySiteBtn": {
     "message": "已被网站禁用"

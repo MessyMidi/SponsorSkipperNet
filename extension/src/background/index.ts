@@ -31,11 +31,13 @@ import type {
 import {
   addEnabledSite,
   buildMatchPatternsForHostnames,
+  DEFAULT_ENABLED_ROOT_DOMAINS,
   extractSupportedHostname,
   isDefaultEnabledSite,
   isSiteEnabled,
   normalizeHostname,
 } from "../shared/site-access";
+import type { InferenceBridge } from "./inference-bridge";
 import {
   clearSegmentCache,
   createEmptyLocalStats,
@@ -59,12 +61,25 @@ import type {
   TimeRange,
 } from "../shared/types";
 
-const OFFSCREEN_DOCUMENT_PATH = "offscreen.html";
 const DEFAULT_PREFETCH_MAX_BYTES = 16 * 1024 * 1024;
 const CUSTOM_SITE_MAIN_SCRIPT_ID = "ssn-custom-sites-main";
 const CUSTOM_SITE_CONTENT_SCRIPT_ID = "ssn-custom-sites-content";
 const CUSTOM_SITE_SCRIPT_IDS = [CUSTOM_SITE_MAIN_SCRIPT_ID, CUSTOM_SITE_CONTENT_SCRIPT_ID];
 
+function hasDefaultSiteOrigins(origins: readonly string[] | undefined): boolean {
+  if (!Array.isArray(origins)) return false;
+  for (const origin of origins) {
+    if (typeof origin !== "string") continue;
+    const match = origin.match(/^(?:https?|\*):\/\/(?:\*\.)?([^/*]+)\//i);
+    if (!match) continue;
+    if (isDefaultEnabledSite(match[1])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function initBackground(bridge: InferenceBridge): void {
 const tabStatusMap = new Map<number, AnalysisStatus>();
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -246,12 +261,16 @@ async function handleSyncSiteScripts(req: SyncSiteScriptsRequest): Promise<SyncS
     const injectedTabIds: number[] = [];
     const targetHost = normalizeHostname(req.injectHostname);
     if (targetHost && isSiteEnabled(targetHost, settings.enabledSites)) {
+      const targetIsDefault = isDefaultEnabledSite(targetHost);
       const candidateTabs = await chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);
       const matchingTabIds: number[] = [];
       for (const tab of candidateTabs) {
         if (typeof tab.id !== "number") continue;
         const tabHost = extractSupportedHostname(tab.url);
-        if (tabHost === targetHost) {
+        if (
+          tabHost &&
+          (tabHost === targetHost || (targetIsDefault && isDefaultEnabledSite(tabHost)))
+        ) {
           matchingTabIds.push(tab.id);
         }
       }
@@ -261,7 +280,11 @@ async function handleSyncSiteScripts(req: SyncSiteScriptsRequest): Promise<SyncS
       ) {
         const activeTab = await chrome.tabs.get(req.activeTabId).catch(() => null);
         const activeHost = extractSupportedHostname(activeTab?.url);
-        if (!activeHost || activeHost === targetHost) {
+        if (
+          !activeHost ||
+          activeHost === targetHost ||
+          (targetIsDefault && isDefaultEnabledSite(activeHost))
+        ) {
           matchingTabIds.unshift(req.activeTabId);
         }
       } else if (typeof req.activeTabId === "number") {
@@ -317,20 +340,29 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 if (chrome.permissions?.onAdded) {
   chrome.permissions.onAdded.addListener((perms) => {
     const addedHosts = extractCustomHostsFromOrigins(perms.origins);
-    if (addedHosts.length === 0) return;
+    const addedDefault = hasDefaultSiteOrigins(perms.origins);
+    if (addedHosts.length === 0 && !addedDefault) return;
     void (async () => {
-      let settings = await loadSettings();
-      let nextSites = settings.enabledSites;
-      for (const host of addedHosts) {
-        nextSites = addEnabledSite(nextSites, host);
+      if (addedHosts.length > 0) {
+        let settings = await loadSettings();
+        let nextSites = settings.enabledSites;
+        for (const host of addedHosts) {
+          nextSites = addEnabledSite(nextSites, host);
+        }
+        if (!sameStringList(nextSites, settings.enabledSites)) {
+          settings = await saveSettings({ enabledSites: nextSites });
+        }
+        for (const host of addedHosts) {
+          await handleSyncSiteScripts({
+            type: "SYNC_SITE_SCRIPTS",
+            injectHostname: host,
+          });
+        }
       }
-      if (!sameStringList(nextSites, settings.enabledSites)) {
-        settings = await saveSettings({ enabledSites: nextSites });
-      }
-      for (const host of addedHosts) {
+      if (addedDefault) {
         await handleSyncSiteScripts({
           type: "SYNC_SITE_SCRIPTS",
-          injectHostname: host,
+          injectHostname: DEFAULT_ENABLED_ROOT_DOMAINS[0],
         });
       }
     })();
@@ -364,89 +396,20 @@ function enqueueCacheOp<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
-let creatingOffscreen: Promise<void> | null = null;
-
-async function hasOffscreenDocument(): Promise<boolean> {
-  const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH);
-
-  if (typeof chrome.runtime.getContexts === "function") {
-    const contexts = await chrome.runtime.getContexts({
-      contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
-      documentUrls: [offscreenUrl],
-    });
-    return contexts.length > 0;
-  }
-
-  const globalClients = (
-    globalThis as unknown as {
-      clients?: { matchAll?: () => Promise<Array<{ url: string }>> };
-    }
-  ).clients;
-  if (globalClients && typeof globalClients.matchAll === "function") {
-    const matched = await globalClients.matchAll();
-    return matched.some((c) => c.url === offscreenUrl);
-  }
-
-  return false;
-}
-
-async function ensureOffscreenDocument(): Promise<void> {
-  if (await hasOffscreenDocument()) return;
-  if (creatingOffscreen) {
-    await creatingOffscreen;
-    return;
-  }
-
-  creatingOffscreen = (async () => {
-    try {
-      const reasons = [chrome.offscreen.Reason.WORKERS];
-      if ("BATTERY_STATUS" in chrome.offscreen.Reason) {
-        reasons.push(chrome.offscreen.Reason.BATTERY_STATUS);
-      }
-      await chrome.offscreen.createDocument({
-        url: OFFSCREEN_DOCUMENT_PATH,
-        reasons,
-        justification: "Run local ONNX sponsor detection and monitor battery power when requested",
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.toLowerCase().includes("only a single offscreen document")) {
-        throw err;
-      }
-    } finally {
-      creatingOffscreen = null;
-    }
-  })();
-
-  await creatingOffscreen;
+async function hasInferenceHost(): Promise<boolean> {
+  return bridge.hasActiveHost();
 }
 
 async function recycleOffscreenForPowerPreference(): Promise<void> {
-  if (!(await hasOffscreenDocument())) return;
-  try {
-    if (typeof chrome.offscreen?.closeDocument === "function") {
-      await chrome.offscreen.closeDocument();
-    }
-  } catch {
-    // Ignore if already closed
-  }
+  await bridge.recycleForPowerPreference();
   const settings = await loadSettings();
   if (settings.pauseOnBattery) {
     void syncBatteryPauseSetting();
   }
 }
 
-async function forwardToOffscreen<T>(message: RuntimeRequest): Promise<T> {
-  await ensureOffscreenDocument();
-  return new Promise<T>((resolve, reject) => {
-    chrome.runtime.sendMessage({ ...message, target: "offscreen" }, (response: T) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message || "Local inference IPC failed"));
-        return;
-      }
-      resolve(response);
-    });
-  });
+async function forwardToInference<T>(message: RuntimeRequest): Promise<T> {
+  return bridge.forward<T>(message);
 }
 
 let batteryPauseSync: Promise<void> | null = null;
@@ -475,12 +438,16 @@ function setBatteryPaused(paused: boolean): void {
   }).catch(() => undefined);
 }
 
+bridge.setBatteryPauseCallback?.((paused) => {
+  setBatteryPaused(paused);
+});
+
 function syncBatteryPauseSetting(): Promise<void> {
   // Serialize setting changes so a delayed battery read cannot re-enable an old preference.
   const next = (batteryPauseSync ?? Promise.resolve()).then(async () => {
     const { pauseOnBattery } = await loadSettings();
-    if (pauseOnBattery || await hasOffscreenDocument()) {
-      const response = await forwardToOffscreen<{ ok: boolean }>({
+    if (pauseOnBattery || await hasInferenceHost()) {
+      const response = await forwardToInference<{ ok: boolean }>({
         type: "SET_BATTERY_PAUSE",
         enabled: pauseOnBattery,
       });
@@ -683,7 +650,7 @@ async function handleEncodeAudioBatch(
   try {
     await getBatteryPauseState();
     batteryWork.signal.throwIfAborted();
-    const resp = await forwardToOffscreen<EncodeAudioBatchResponse>(req);
+    const resp = await forwardToInference<EncodeAudioBatchResponse>(req);
     return resp ?? { ok: false, error: "Local audio encoder returned empty response" };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -696,7 +663,7 @@ async function handlePredictSponsorHead(
   try {
     await getBatteryPauseState();
     batteryWork.signal.throwIfAborted();
-    const resp = await forwardToOffscreen<PredictSponsorHeadResponse>(req);
+    const resp = await forwardToInference<PredictSponsorHeadResponse>(req);
     return resp ?? { ok: false, error: "Local SponsorSkipperNet head returned empty response" };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -705,7 +672,7 @@ async function handlePredictSponsorHead(
 
 async function handleGetModelInfo(req: GetModelInfoRequest): Promise<GetModelInfoResponse> {
   try {
-    const resp = await forwardToOffscreen<GetModelInfoResponse>(req);
+    const resp = await forwardToInference<GetModelInfoResponse>(req);
     if (resp) return resp;
   } catch (err) {
     const fallbackHead = await getCurrentHeadInfo();
@@ -733,7 +700,7 @@ async function handleReloadSponsorHead(
   req: ReloadSponsorHeadRequest
 ): Promise<ReloadSponsorHeadResponse> {
   try {
-    const resp = await forwardToOffscreen<ReloadSponsorHeadResponse>(req);
+    const resp = await forwardToInference<ReloadSponsorHeadResponse>(req);
     if (!resp) return { ok: false, error: "No response while reloading head" };
     if (resp.ok) {
       await enqueueCacheOp(() => clearSegmentCache());
@@ -862,7 +829,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeRequest, sender, sendRespo
       return true;
 
     case "BATTERY_PAUSE_CHANGED":
-      if (sender.url === chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH)) {
+      if (bridge.isBatteryPauseSender(sender)) {
         setBatteryPaused(message.paused);
         sendResponse({ ok: true });
       }
@@ -883,8 +850,8 @@ chrome.runtime.onMessage.addListener((message: RuntimeRequest, sender, sendRespo
     case "CLEAR_OFFSCREEN_VIDEO_CACHE": {
       const req = message as ClearOffscreenVideoCacheRequest;
       void (async () => {
-        if (await hasOffscreenDocument()) {
-          await forwardToOffscreen<{ ok: boolean }>(req).catch(() => ({ ok: true }));
+        if (await hasInferenceHost()) {
+          await forwardToInference<{ ok: boolean }>(req).catch(() => ({ ok: true }));
         }
         sendResponse({ ok: true });
       })();
@@ -978,3 +945,4 @@ chrome.runtime.onMessage.addListener((message: RuntimeRequest, sender, sendRespo
       return false;
   }
 });
+}

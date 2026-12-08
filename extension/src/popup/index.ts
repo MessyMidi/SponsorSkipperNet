@@ -29,6 +29,7 @@ import type {
 import {
   addEnabledSite,
   buildMatchPatternsForHostnames,
+  DEFAULT_SITE_HOST_PERMISSIONS,
   extractSupportedHostname,
   isDefaultEnabledSite,
   isSiteEnabled,
@@ -341,6 +342,7 @@ async function initPopup(): Promise<void> {
 
   let activeTabId: number | null = null;
   let activeHostname: string | null = null;
+  let activeSiteNeedsHostPermission = false;
   let activeSitePolicy: SitePolicy = DEFAULT_SITE_POLICY;
   let pendingEnableHostname: string | null = null;
   let currentSettings: ExtensionSettings = DEFAULT_SETTINGS;
@@ -351,6 +353,24 @@ async function initPopup(): Promise<void> {
   let lastSegmentsRenderKey = "";
   let toastTimer: number | null = null;
   let pollTimer: number | null = null;
+
+  const popupUrlParams = new URLSearchParams(window.location.search);
+  const isStandalonePage = popupUrlParams.get("standalone") === "1";
+  const isFirefoxExtension =
+    typeof chrome !== "undefined" &&
+    typeof chrome.runtime?.getURL === "function" &&
+    chrome.runtime.getURL("").startsWith("moz-extension:");
+  const supportsBatteryApi =
+    typeof navigator !== "undefined" &&
+    typeof (navigator as Navigator & { getBattery?: unknown }).getBattery === "function";
+
+  if (isStandalonePage) {
+    document.documentElement.classList.add("is-standalone");
+    document.body.classList.add("is-standalone");
+  }
+  if (!supportsBatteryApi) {
+    inputPauseOnBattery.closest("label")?.classList.add("hidden");
+  }
 
   const expandedSegmentIds = new Set<string>();
   const categorySelectMap = new Map<SegmentCategory, HTMLSelectElement>();
@@ -508,14 +528,51 @@ async function initPopup(): Promise<void> {
     renderEnabledSitesList(settings.enabledSites);
   }
 
+  function getRequiredOriginsForHost(hostname: string): string[] {
+    if (isDefaultEnabledSite(hostname)) {
+      return [...DEFAULT_SITE_HOST_PERMISSIONS];
+    }
+    return buildMatchPatternsForHostnames([hostname]);
+  }
+
+  async function refreshActiveSitePermissionState(): Promise<void> {
+    if (!activeHostname || !isSiteEnabled(activeHostname, currentSettings.enabledSites)) {
+      activeSiteNeedsHostPermission = false;
+      return;
+    }
+    if (!chrome.permissions?.contains) {
+      activeSiteNeedsHostPermission = false;
+      return;
+    }
+    const origins = getRequiredOriginsForHost(activeHostname);
+    if (origins.length === 0) {
+      activeSiteNeedsHostPermission = false;
+      return;
+    }
+    try {
+      const hasPerm = await chrome.permissions.contains({ origins });
+      activeSiteNeedsHostPermission = !hasPerm;
+    } catch {
+      activeSiteNeedsHostPermission = false;
+    }
+  }
+
   function isActiveSiteDisabled(): boolean {
     if (!activeHostname) return false;
     return !isSiteEnabled(activeHostname, currentSettings.enabledSites);
   }
 
+  function isActiveSiteBlockedOrUnpermitted(): boolean {
+    return isActiveSiteDisabled() || activeSiteNeedsHostPermission;
+  }
+
   function isActiveSiteCustomEnabled(): boolean {
     if (!activeHostname) return false;
-    return !isDefaultEnabledSite(activeHostname) && isSiteEnabled(activeHostname, currentSettings.enabledSites);
+    return (
+      !activeSiteNeedsHostPermission &&
+      !isDefaultEnabledSite(activeHostname) &&
+      isSiteEnabled(activeHostname, currentSettings.enabledSites)
+    );
   }
 
   function openSiteConfirmModal(hostname: string, policy: SitePolicy): void {
@@ -562,6 +619,26 @@ async function initPopup(): Promise<void> {
       siteDisabledCard.classList.add("hidden");
       customSiteBar.classList.add("hidden");
       videoEmptyDesc.textContent = t("emptyOpenYoutubeDesc");
+      return;
+    }
+
+    if (activeSiteNeedsHostPermission) {
+      const displayHost = isDefaultEnabledSite(activeHostname) ? "youtube.com" : activeHostname;
+      siteDisabledHost.textContent = displayHost;
+      siteDisabledHost.title = activeHostname;
+      siteDisabledCard.classList.remove("is-site-blocked");
+      siteDisabledBadge.classList.remove("is-blocked");
+      siteDisabledBadge.textContent = t("sitePermissionNeededBadge");
+      renderLocalizedWithStrong(siteDisabledDesc, "sitePermissionNeededDesc", displayHost);
+      siteDisabledReason.textContent = "";
+      siteDisabledReason.classList.add("hidden");
+      btnEnableSite.textContent = t("siteGrantPermissionBtn", [displayHost]);
+      btnEnableSite.disabled = false;
+
+      siteDisabledCard.classList.remove("hidden");
+      customSiteBar.classList.add("hidden");
+      videoEmptyState.classList.add("hidden");
+      videoContent.classList.add("hidden");
       return;
     }
 
@@ -624,14 +701,40 @@ async function initPopup(): Promise<void> {
     renderEnabledSitesList(currentSettings.enabledSites);
     if (activeHostname === hostname) {
       lastStatus = null;
+      activeSiteNeedsHostPermission = false;
       activeSitePolicy = await probeActiveTabSitePolicy(activeTabId);
     }
     renderSiteAccessUI();
-    if (!isActiveSiteDisabled()) {
+    if (!isActiveSiteBlockedOrUnpermitted()) {
       renderVideoStatus(lastStatus);
     }
     if (showSettingsToast) {
       showToast(t("toastSiteDisabled", [hostname]), "ok");
+    }
+  }
+
+  async function grantHostPermissionForActiveSite(hostname: string): Promise<void> {
+    btnEnableSite.disabled = true;
+    try {
+      const origins = getRequiredOriginsForHost(hostname);
+      if (origins.length > 0 && chrome.permissions?.request) {
+        const granted = await chrome.permissions.request({ origins });
+        if (!granted) {
+          return;
+        }
+      }
+      activeSiteNeedsHostPermission = false;
+      await sendRuntimeMessage<SyncSiteScriptsResponse>({
+        type: "SYNC_SITE_SCRIPTS",
+        injectHostname: hostname,
+        activeTabId: activeTabId ?? undefined,
+      });
+      await broadcastSettingsToTabs(activeTabId, currentSettings);
+      renderSiteAccessUI();
+      renderVideoStatus(lastStatus);
+      window.setTimeout(() => void refreshActiveTabStatus(), 280);
+    } finally {
+      btnEnableSite.disabled = false;
     }
   }
 
@@ -649,6 +752,7 @@ async function initPopup(): Promise<void> {
       }
       const nextSites = addEnabledSite(currentSettings.enabledSites, hostname);
       currentSettings = await saveSettings({ enabledSites: nextSites });
+      activeSiteNeedsHostPermission = false;
       await sendRuntimeMessage<SyncSiteScriptsResponse>({
         type: "SYNC_SITE_SCRIPTS",
         injectHostname: hostname,
@@ -1074,7 +1178,7 @@ async function initPopup(): Promise<void> {
 
   function renderVideoStatus(status: AnalysisStatus | null): void {
     lastStatus = status;
-    if (isActiveSiteDisabled()) {
+    if (isActiveSiteBlockedOrUnpermitted()) {
       renderSiteAccessUI();
       return;
     }
@@ -1117,14 +1221,14 @@ async function initPopup(): Promise<void> {
 
     btnReanalyze.disabled =
       !currentSettings.enabled ||
-      isActiveSiteDisabled() ||
+      isActiveSiteBlockedOrUnpermitted() ||
       status.phase === "loading_model" ||
       status.phase === "paused_on_battery";
     renderSegments(status.segments ?? []);
   }
 
   async function refreshActiveTabStatus(): Promise<void> {
-    if (activeTabId === null || isActiveSiteDisabled()) {
+    if (activeTabId === null || isActiveSiteBlockedOrUnpermitted()) {
       renderVideoStatus(null);
       return;
     }
@@ -1205,7 +1309,13 @@ async function initPopup(): Promise<void> {
   });
 
   btnEnableSite.addEventListener("click", async () => {
-    if (!activeHostname || !isActiveSiteDisabled()) return;
+    if (!activeHostname) return;
+    if (activeSiteNeedsHostPermission) {
+      // Request host permission synchronously within the click handler (required by Firefox).
+      await grantHostPermissionForActiveSite(activeHostname);
+      return;
+    }
+    if (!isActiveSiteDisabled()) return;
     btnEnableSite.disabled = true;
     try {
       activeSitePolicy = await probeActiveTabSitePolicy(activeTabId);
@@ -1260,6 +1370,14 @@ async function initPopup(): Promise<void> {
   });
 
   btnImportHead.addEventListener("click", () => {
+    // Firefox closes toolbar popups when an OS file picker opens; launch Settings in a full tab.
+    if (isFirefoxExtension && !isStandalonePage && chrome.tabs?.create) {
+      void chrome.tabs.create({
+        url: chrome.runtime.getURL("popup.html?tab=settings&standalone=1"),
+      });
+      window.close();
+      return;
+    }
     inputCustomHead.value = "";
     inputCustomHead.click();
   });
@@ -1371,10 +1489,14 @@ async function initPopup(): Promise<void> {
   applyDocumentI18n(document);
   buildCategoryRulesUI();
   populateSettingsForm(currentSettings);
+  await refreshActiveSitePermissionState();
   if (activeHostname && isActiveSiteDisabled()) {
     activeSitePolicy = await probeActiveTabSitePolicy(activeTabId);
   }
   renderSiteAccessUI();
+  if (popupUrlParams.get("tab") === "settings") {
+    switchTab("tab-settings");
+  }
 
   await Promise.all([refreshActiveTabStatus(), refreshUsageStats(), refreshModelInfo()]);
 

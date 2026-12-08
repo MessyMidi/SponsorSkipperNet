@@ -34,24 +34,17 @@ jobs:
         run: pnpm test
       - name: Sync pretrained ONNX weights into extension
         run: node ../scripts/sync-weights.mjs
-      - name: Build production extension bundle (no sourcemaps)
-        run: pnpm build
-      - name: Verify production bundle constraints (no .js.map & zip < 60 MB)
+      - name: Build production Chrome & Firefox extension bundles (no sourcemaps)
+        run: pnpm build:all
+      - name: Package & verify Chrome (.zip) and Firefox (.xpi) bundle constraints (< 60 MB, no .map)
         run: |
-          if find dist -name "*.map" | grep -q .; then
+          if find dist dist-firefox -name "*.map" | grep -q .; then
             echo "ERROR: Unexpected sourcemap files in production dist" >&2
             exit 1
           fi
-          UNCOMPRESSED_BYTES=$(du -sb dist | awk '{print $1}')
-          echo "Production dist/ uncompressed size: $((UNCOMPRESSED_BYTES / 1024 / 1024)) MB (${UNCOMPRESSED_BYTES} bytes)"
-          (cd dist && zip -9 -r /tmp/extension-ci-check.zip . >/dev/null)
-          ZIP_BYTES=$(stat -c%s /tmp/extension-ci-check.zip)
-          rm -f /tmp/extension-ci-check.zip
-          echo "Production extension ZIP size: $((ZIP_BYTES / 1024 / 1024)) MB (${ZIP_BYTES} bytes)"
-          if [ "${ZIP_BYTES}" -gt 62914560 ]; then
-            echo "ERROR: Production extension ZIP exceeds 60 MB budget (${ZIP_BYTES} bytes)!" >&2
-            exit 1
-          fi
+          pnpm package:all --skip-build --out-dir=/tmp/ssn-ci-artifacts
+          ls -lh /tmp/ssn-ci-artifacts
+          rm -rf /tmp/ssn-ci-artifacts
 
   python-ci:
     name: Python Compile & CPU Smoke Tests

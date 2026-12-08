@@ -7,6 +7,13 @@ interface BatteryStatus extends EventTarget {
 let batteryStatus: Promise<BatteryStatus | null> | undefined;
 let monitoredBattery: BatteryStatus | null = null;
 let batteryWork = new AbortController();
+let customNotifier: ((paused: boolean) => Promise<unknown>) | null = null;
+
+export function setBatteryPauseNotifier(
+  notifier: ((paused: boolean) => Promise<unknown>) | null
+): void {
+  customNotifier = notifier;
+}
 
 async function readBatteryStatus(): Promise<BatteryStatus | null> {
   const batteryNavigator = navigator as Navigator & {
@@ -21,6 +28,9 @@ function updateBatteryPause(): Promise<unknown> {
     batteryWork.abort(new Error(BATTERY_PAUSE_MESSAGE));
   } else if (batteryWork.signal.aborted) {
     batteryWork = new AbortController();
+  }
+  if (customNotifier) {
+    return customNotifier(paused);
   }
   return chrome.runtime.sendMessage({
     type: "BATTERY_PAUSE_CHANGED",

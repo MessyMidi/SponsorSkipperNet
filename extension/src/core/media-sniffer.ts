@@ -156,6 +156,42 @@ function isTrackingParam(key: string): boolean {
   return false;
 }
 
+function decodeQueryComponent(raw: string): string {
+  const replaced = raw.replace(/\+/g, " ");
+  try {
+    return decodeURIComponent(replaced);
+  } catch {
+    return replaced;
+  }
+}
+
+function encodeQueryComponent(raw: string): string {
+  return encodeURIComponent(raw).replace(/%20/g, "+");
+}
+
+/**
+ * Parse, filter tracking params, and stably sort a URL search string using pure JS.
+ * Avoids iterating `URLSearchParams.prototype.entries()`, which throws a cross-compartment
+ * `Permission denied` error under Firefox's Xray wrappers in MV3 content scripts.
+ */
+function canonicalizeFilteredQuery(rawSearch: string): string {
+  const body = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
+  if (!body) return "";
+  const pairs: Array<[string, string]> = [];
+  for (const part of body.split("&")) {
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    const rawKey = eqIdx === -1 ? part : part.slice(0, eqIdx);
+    const rawVal = eqIdx === -1 ? "" : part.slice(eqIdx + 1);
+    const key = decodeQueryComponent(rawKey);
+    if (!isTrackingParam(key)) {
+      pairs.push([key, decodeQueryComponent(rawVal)]);
+    }
+  }
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return pairs.map(([k, v]) => `${encodeQueryComponent(k)}=${encodeQueryComponent(v)}`).join("&");
+}
+
 /**
  * Normalize a page URL into a deterministic generic media cache key
  * (strips transient playback timestamps and analytics tracking params).
@@ -167,14 +203,7 @@ export function buildGenericMediaKey(
 ): string {
   try {
     const u = new URL(pageUrl);
-    const params = new URLSearchParams();
-    for (const [k, v] of u.searchParams.entries()) {
-      if (!isTrackingParam(k)) {
-        params.append(k, v);
-      }
-    }
-    params.sort();
-    const qs = params.toString();
+    const qs = canonicalizeFilteredQuery(u.search);
     const canonicalPath = qs ? `${u.pathname}?${qs}` : u.pathname;
     const base = `${u.hostname.toLowerCase()}${canonicalPath}`;
 

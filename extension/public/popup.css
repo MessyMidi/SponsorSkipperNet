@@ -55,6 +55,31 @@ body {
   background: var(--bg);
 }
 
+html.is-standalone,
+body.is-standalone {
+  width: 100%;
+  min-height: 100vh;
+  max-height: none;
+  overflow: auto;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 24px 16px;
+}
+
+body.is-standalone .app {
+  width: min(440px, 100%);
+  max-height: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-box);
+  overflow: hidden;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #424654 var(--bg);
+}
+
 ::-webkit-scrollbar {
   width: 6px;
 }

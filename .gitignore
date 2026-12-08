@@ -1,6 +1,7 @@
 # Node / Extension build artifacts
 extension/node_modules/
 extension/dist/
+extension/dist-firefox/
 extension/public/models/*.onnx
 *.js.map
 *.tsbuildinfo
@@ -29,6 +30,7 @@ training/features/
 # Release archives & OS junk
 release-artifacts/
 *.zip
+*.xpi
 *.tar.gz
 .DS_Store
 Thumbs.db
