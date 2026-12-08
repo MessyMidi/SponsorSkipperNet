@@ -713,12 +713,25 @@ async function initPopup(): Promise<void> {
     }
   }
 
+  function requestSitePermissions(origins: string[]): Promise<boolean> {
+    const alreadyGranted = isFirefoxExtension && !isStandalonePage && typeof chrome.permissions.contains === "function"
+      ? chrome.permissions.contains({ origins })
+      : undefined;
+    // Start the request in the click handler before yielding to Firefox.
+    const request = chrome.permissions.request({ origins });
+    void alreadyGranted?.then((granted) => {
+      // The background onAdded listener handles a new grant after the popup closes.
+      if (!granted) window.close();
+    }).catch(() => undefined);
+    return request;
+  }
+
   async function grantHostPermissionForActiveSite(hostname: string): Promise<void> {
     btnEnableSite.disabled = true;
     try {
       const origins = getRequiredOriginsForHost(hostname);
-      if (origins.length > 0 && chrome.permissions?.request) {
-        const granted = await chrome.permissions.request({ origins });
+      if (origins.length > 0 && typeof chrome.permissions?.request === "function") {
+        const granted = await requestSitePermissions(origins);
         if (!granted) {
           return;
         }
@@ -741,10 +754,11 @@ async function initPopup(): Promise<void> {
   async function confirmEnableSite(hostname: string): Promise<void> {
     btnConfirmEnable.disabled = true;
     btnEnableSite.disabled = true;
+    if (isFirefoxExtension && !isStandalonePage) closeSiteConfirmModal();
     try {
       const origins = buildMatchPatternsForHostnames([hostname]);
-      if (origins.length > 0 && chrome.permissions?.request) {
-        const granted = await chrome.permissions.request({ origins });
+      if (origins.length > 0 && typeof chrome.permissions?.request === "function") {
+        const granted = await requestSitePermissions(origins);
         if (!granted) {
           closeSiteConfirmModal();
           return;
